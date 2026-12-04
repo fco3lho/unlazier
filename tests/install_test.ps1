@@ -288,6 +288,10 @@ function Test-InstallAddsAllLayers {
         @($claudeSettings.hooks.PreToolUse | Where-Object { $_.matcher -eq 'Agent' } | ForEach-Object { $_.hooks } |
             Where-Object { $_.command.Contains('inject.ps1" claude dispatch') }).Count -eq 1
     }
+    Assert-That 'Claude project gate hook before every tool' {
+        @($claudeSettings.hooks.PreToolUse | Where-Object { $null -eq $_.PSObject.Properties['matcher'] } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude gate') }).Count -eq 1
+    }
     Assert-That 'Claude status line installed' { $claudeSettings.statusLine.command.Contains('claude-statusline.ps1') }
     Assert-That 'Claude status line refreshes every minute' { $claudeSettings.statusLine.refreshInterval -eq 60 }
     Assert-That 'Codex hooks registered' {
@@ -1569,6 +1573,216 @@ function Test-UpgradeRemovesObsoletePayload {
     }
 }
 
+$GatePrefix = 'Project gate (.unlazier/gates.json): '
+
+# Runs the gate event from a project folder, as Claude Code does, with the given hook input.
+function Invoke-GateHook {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    Push-Location -LiteralPath $Folder
+    try {
+        return Invoke-ClaudeHook $TestHome 'gate' $InputText
+    } finally {
+        Pop-Location
+    }
+}
+
+function Test-GateDeniesCall {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    $output = (ConvertFrom-OutputJson (Invoke-GateHook $TestHome $Folder $InputText)).hookSpecificOutput
+    return $output.hookEventName -eq 'PreToolUse' -and $output.permissionDecision -eq 'deny'
+}
+
+function Get-GateDenial {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return (ConvertFrom-OutputJson (Invoke-GateHook $TestHome $Folder $InputText)).hookSpecificOutput.permissionDecisionReason
+}
+
+# An allowed call prints nothing and succeeds: any other status could block it in Claude Code.
+function Test-GateAllowsCall {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return Test-NoOutput (Invoke-GateHook $TestHome $Folder $InputText)
+}
+
+function Get-GateErrors {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return (@((Invoke-GateHook $TestHome $Folder $InputText).Errors) -join "`n")
+}
+
+function Get-BashCallInput {
+    param([string]$Command, [string]$Session = 's1')
+    return ConvertTo-Json -Compress -InputObject ([pscustomobject]@{
+        session_id = $Session; tool_name = 'Bash'; tool_input = [pscustomobject]@{ command = $Command } })
+}
+
+function Get-FileCallInput {
+    param([string]$Tool, [string]$Path, [string]$Field = 'file_path')
+    return ConvertTo-Json -Compress -InputObject ([pscustomobject]@{
+        session_id = 's1'; tool_name = $Tool; tool_input = [pscustomobject]@{ $Field = $Path } })
+}
+
+function Write-ProjectGates {
+    param([string]$Project, [string]$Text)
+    Write-TestFile (Join-TestPath $Project '.unlazier/gates.json') $Text
+}
+
+function Test-ProjectGatesMatchCalls {
+    Write-Host 'project gates deny the tool calls they match'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    [void][System.IO.Directory]::CreateDirectory((Join-TestPath $project 'src'))
+    $read = Get-BashCallInput 'cat src/a.ts'
+
+    Assert-That 'no gates file allows the call' { Test-GateAllowsCall $testHome $project $read }
+    Write-ProjectGates $project ('{"gates": [' +
+        '{"tool": "Bash", "command_matches": "^(cat|sed|head|tail) ", "paths": ["src/**"], "deny": "Read files under src/ with the Read tool."},' +
+        '{"tool": "Bash", "command_matches": "gh pr create", "deny": "Open pull requests from the web page."},' +
+        '{"tool": "Edit", "paths": ["docs/*.md"], "deny": "The docs are generated."},' +
+        '{"tool": "NotebookEdit", "paths": ["src/**"], "deny": "Notebooks are read-only."},' +
+        '{"tool": "WebFetch", "command_matches": ".", "deny": "Never matches a call without a command."}]}')
+
+    Assert-That 'a tool without gates is allowed' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Read' (Join-TestPath $project 'src/a.ts')) }
+    Assert-That 'a matching command is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create --fill') }
+    Assert-That 'the denial names the gates file and its message' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'gh pr create --fill')) -eq "${GatePrefix}Open pull requests from the web page."
+    }
+    Assert-That 'a command that does not match is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'gh pr list') }
+    Assert-That 'a command pattern never matches a call without a command' {
+        Test-GateAllowsCall $testHome $project '{"session_id":"s1","tool_name":"WebFetch","tool_input":{"url":"https://example.com"}}'
+    }
+    Assert-That 'a file inside the glob is denied' { Test-GateDeniesCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'docs/guide.md')) }
+    Assert-That 'a file outside the glob is allowed' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'guide.md')) }
+    Assert-That '* does not cross a slash' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'docs/api/guide.md')) }
+    Assert-That 'a notebook path is a candidate' {
+        Test-GateDeniesCall $testHome $project (Get-FileCallInput 'NotebookEdit' (Join-TestPath $project 'src/n.ipynb') 'notebook_path')
+    }
+    Assert-That 'a path gate never matches a call without a path' { Test-GateAllowsCall $testHome $project '{"session_id":"s1","tool_name":"Edit","tool_input":{}}' }
+    Assert-That 'a relative path in a command is denied' { Test-GateDeniesCall $testHome $project $read }
+    Assert-That 'a ./ path in a command is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'head -n 5 ./src/a.ts') }
+    Assert-That 'an absolute path under the root is denied' {
+        Test-GateDeniesCall $testHome $project (Get-BashCallInput "tail $(Join-TestPath $project 'src/a.ts')")
+    }
+    Assert-That 'a backslash path is compared with slashes' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat src\a.ts') }
+    Assert-That 'a double-quoted path is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat "src/a.ts"') }
+    Assert-That 'a single-quoted path is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput "sed -n 1p 'src/a.ts'") }
+    Assert-That '** crosses slashes' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat src/deep/er/a.ts') }
+    Assert-That 'the pattern without the path is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'cat README.md') }
+    Assert-That 'the path without the pattern is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'grep -n x src/a.ts') }
+    Assert-That 'the first denying gate wins' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'cat src/a.ts; gh pr create')) -eq "${GatePrefix}Read files under src/ with the Read tool."
+    }
+    Assert-That 'a subagent call is gated' {
+        Test-GateDeniesCall $testHome $project '{"session_id":"s1","agent_id":"a1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"cat src/a.ts"}}'
+    }
+    Assert-That 'the gate event is only for Claude' { (Invoke-Inject $testHome '.claude' 'codex' 'gate').ExitCode -eq 2 }
+
+    # Git may be missing where the suite runs locally; the CI runners have it.
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $ErrorActionPreference = 'Continue'
+        & git -c init.defaultBranch=main -C $project init -q 2>&1 | Out-Null
+        $root = [System.IO.Path]::GetFullPath((& git -C $project rev-parse --show-toplevel))
+        Assert-That 'the root is the repository top level from a subfolder' {
+            Test-GateDeniesCall $testHome (Join-TestPath $project 'src') (Get-FileCallInput 'Edit' (Join-TestPath $root 'docs/guide.md'))
+        }
+    }
+}
+
+function Test-ProjectGatesRequireSkills {
+    Write-Host 'a project gate with a skill is satisfied once the skill ran in the session'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    $state = Get-SessionStatePath $testHome
+    Write-ProjectGates $project ('{"gates": [' +
+        '{"tool": "Bash", "command_matches": "gh pr create", "requires_skill": "review", "deny": "Run the review skill first."},' +
+        '{"tool": "Bash", "command_matches": "git push", "requires_skill": "requesting-code-review", "deny": "Request a code review first."}]}')
+
+    Assert-That 'the gate denies before the skill ran' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Write-TestFile $state '{"skills": {"prereview": true, "review-later": true}}'
+    Assert-That 'another skill that contains the name does not count' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Write-TestFile $state '{"skills": {"review": true}}'
+    Assert-That 'the gate allows once the skill ran' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Assert-That 'another session still needs the skill' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create' 's2') }
+    Assert-That 'a satisfied gate lets a later gate deny' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'gh pr create && git push')) -eq "${GatePrefix}Request a code review first."
+    }
+    Write-TestFile $state '{"skills": {"superpowers:requesting-code-review": true}}'
+    Assert-That 'a plugin skill satisfies its plain name' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'git push') }
+    Write-TestFile $state '{"skills": ["requesting-code-review"]}'
+    Assert-That 'skills of the wrong shape count as none' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'git push') }
+}
+
+function Test-ProjectGatesUntrustedFiles {
+    Write-Host 'project gates keep control characters out and never block by accident'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    $delete = Get-BashCallInput 'rm -rf build'
+    $emoji = [char]::ConvertFromUtf32(0x1F600)
+    $ignoring = 'inject.ps1: ignoring .unlazier/gates.json: '
+
+    $deny = 'Stop' + [char]7 + ' here' + [char]0x202E + "`n now" + ($emoji * 400)
+    Write-ProjectGates $project (ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ gates = @([pscustomobject]@{ tool = 'Bash'; deny = $deny }) }))
+    Assert-That 'the message loses control characters and stops at 300 characters' {
+        (Get-GateDenial $testHome $project $delete) -eq (ConvertTo-ConsoleText "${GatePrefix}Stop here now$($emoji * 287)...")
+    }
+
+    Write-ProjectGates $project '{"gates": ['
+    Assert-That 'invalid JSON allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'invalid JSON is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is not valid JSON" }
+    Write-ProjectGates $project '[{"tool": "Bash", "deny": "Not in an object."}]'
+    Assert-That 'a file that is not an object allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'a file that is not an object is reported' {
+        (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is not a JSON object with a gates array"
+    }
+    Write-ProjectGates $project ('{"gates": [{"tool": "Bash", "deny": "Too large."}], "padding": "' + ('0' * 70000) + '"}')
+    Assert-That 'an oversized file allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'an oversized file is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is larger than 65536 bytes" }
+    Write-ProjectGates $project '{"gates": [{"tool": "Bash", "deny": "Unreadable."}]}'
+    # Windows has no chmod; a file another process holds without sharing cannot be read either.
+    $lock = [System.IO.File]::Open((Join-TestPath $project '.unlazier/gates.json'), 'Open', 'ReadWrite', 'None')
+    try {
+        Assert-That 'an unreadable file allows the call' { Test-GateAllowsCall $testHome $project $delete }
+        Assert-That 'an unreadable file is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it cannot be read" }
+    } finally {
+        $lock.Dispose()
+    }
+
+    Write-ProjectGates $project ('{"gates": [{"tool": "Bash"}, {"tool": "Bash", "deny": ""}, 7,' +
+        '{"tool": "Bash", "paths": "src/**", "deny": "Paths must be a list."},' +
+        '{"tool": "Bash", "command_matches": "(", "deny": "Invalid pattern."}, {"tool": "Bash", "command_matches": "^rm ", "deny": "Do not delete."}]}')
+    Assert-That 'malformed gates and an invalid pattern deny nothing' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'ls') }
+    Assert-That 'a valid gate after them still denies' { (Get-GateDenial $testHome $project $delete) -eq "${GatePrefix}Do not delete." }
+    Assert-That 'malformed gates are skipped silently' { (Get-GateErrors $testHome $project $delete) -eq '' }
+    $fifty = @(1..50 | ForEach-Object { '{"tool": "Read", "deny": "Not this one."}' }) -join ','
+    Write-ProjectGates $project ('{"gates": [' + $fifty + ', {"tool": "Bash", "deny": "Gate 51."}]}')
+    Assert-That 'only the first 50 gates are evaluated' { Test-GateAllowsCall $testHome $project $delete }
+}
+
+function Test-ProjectGateHookInstalled {
+    Write-Host 'the installer registers the project gate hook once and removes it'
+    $testHome = New-TestHome
+    $settings = Join-TestPath $testHome '.claude/settings.json'
+    $userHooks = '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"my-guard"}]}]}}'
+    Write-TestFile $settings $userHooks
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    $preToolUse = (Read-TestJson $settings).hooks.PreToolUse
+    Assert-That 'one gate hook for every tool' {
+        @($preToolUse | Where-Object { $null -eq $_.PSObject.Properties['matcher'] } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude gate') }).Count -eq 1
+    }
+    Assert-That "the user's hook for every tool is kept" { @($preToolUse | ForEach-Object { $_.hooks } | Where-Object { $_.command -eq 'my-guard' }).Count -eq 1 }
+    Assert-That 'the subagent gate stays next to it' {
+        @($preToolUse | Where-Object { $_.matcher -eq 'Agent' } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude dispatch') }).Count -eq 1
+    }
+    Assert-That 'the question alert stays next to it' { Test-HasAlertHook $settings 'PreToolUse' 'AskUserQuestion' }
+    [void](Invoke-Uninstaller $testHome @('-Harness', 'claude'))
+    Assert-That "uninstall leaves only the user's hook" { (ConvertTo-Json -InputObject (Read-TestJson $settings) -Depth 10 -Compress) -eq $userHooks }
+}
+
 function Test-StatusLineSavesUsage {
     Write-Host 'Claude status line shows and saves usage'
     $testHome = New-TestHome
@@ -1777,6 +1991,10 @@ try {
     Test-Waiter
     Test-UpgradeReplacesClaudeUsageHooks
     Test-UpgradeRemovesObsoletePayload
+    Test-ProjectGatesMatchCalls
+    Test-ProjectGatesRequireSkills
+    Test-ProjectGatesUntrustedFiles
+    Test-ProjectGateHookInstalled
     Test-StatusLineSavesUsage
     Test-StatusLineTemporaryFileUnpredictable
     Test-StatusLineUpgrade

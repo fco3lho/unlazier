@@ -8,6 +8,9 @@
 #   subagent     (Codex) prints only the usage line as PostToolUse context after each subagent call.
 #   dispatch     (Claude Code, Codex) denies a subagent call that the usage band does not allow and
 #                prints nothing otherwise.
+#   gate         (Claude Code) runs before every tool call, in the main agent and in subagents;
+#                denies a call that a gate of the project's .unlazier/gates.json matches and
+#                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
 #                the usage line when the band changed since that agent last heard it, and tells
 #                subagents to wrap up in band 4.
@@ -38,6 +41,13 @@ $MaxSectionTitles = 12
 $MaxTitleCharacters = 60
 $MaxTitleListCharacters = 400
 $MaxProjectRulesBytes = 65536
+$GatesFile = '.unlazier/gates.json'
+$MaxGatesBytes = 65536
+$MaxGates = 50
+$MaxGateMessageCharacters = 300
+# A pattern from the gates file runs before every tool call, so one that backtracks without end
+# must not stall the call; jq has no such limit, so this only cuts patterns inject.sh would hang on.
+$GatePatternTimeout = [System.TimeSpan]::FromSeconds(1)
 # Control characters and the bidirectional controls U+202A-U+202E and U+2066-U+2069, built from
 # code points so that this file stays ASCII.
 $HiddenTitleCharacters = '[\p{Cc}' + [char]0x202A + '-' + [char]0x202E + [char]0x2066 + '-' + [char]0x2069 + ']'
@@ -1034,6 +1044,220 @@ function Wait-ForReset {
     return 0
 }
 
+# Reports a gates file that exists but cannot be used, and lets the call through: a broken file
+# must not stop every tool call of the project.
+function Write-GatesIgnored {
+    param([string]$Reason)
+    Write-HookError "ignoring ${GatesFile}: $Reason"
+}
+
+function Test-HasProperty {
+    param($Object, [string]$Name)
+    return $Object -is [System.Management.Automation.PSCustomObject] -and $null -ne $Object.PSObject.Properties[$Name]
+}
+
+# A gate is skipped unless its fields have the expected types, so a mistake in the file never
+# blocks a call; a field present with null is malformed, as in inject.sh.
+function Test-WellFormedGate {
+    param($Gate)
+    if ($Gate -isnot [System.Management.Automation.PSCustomObject] -or (Get-JsonProperty $Gate 'tool') -isnot [string]) {
+        return $false
+    }
+    $deny = Get-JsonProperty $Gate 'deny'
+    if ($deny -isnot [string] -or $deny -eq '') {
+        return $false
+    }
+    foreach ($name in @('command_matches', 'requires_skill')) {
+        if ((Test-HasProperty $Gate $name) -and (Get-JsonProperty $Gate $name) -isnot [string]) {
+            return $false
+        }
+    }
+    if (Test-HasProperty $Gate 'paths') {
+        $paths = Get-JsonProperty $Gate 'paths'
+        return $paths -is [array] -and @($paths | Where-Object { $_ -isnot [string] }).Count -eq 0
+    }
+    return $true
+}
+
+# An invalid or runaway pattern disables only its own gate.
+function Test-GatePattern {
+    param([string]$Text, [string]$Pattern)
+    try {
+        return [regex]::IsMatch($Text, $Pattern, [System.Text.RegularExpressions.RegexOptions]::None, $GatePatternTimeout)
+    } catch {
+        return $false
+    }
+}
+
+# A glob becomes an anchored regular expression: ** matches anything, * and ? anything but a
+# slash, the rest is literal.
+function ConvertTo-GlobPattern {
+    param([string]$Glob)
+    $anyDepth = @($Glob -split '\*\*' | ForEach-Object {
+        @($_ -split '\*' | ForEach-Object {
+            @($_ -split '\?' | ForEach-Object { [regex]::Escape($_) }) -join '[^/]'
+        }) -join '[^/]*'
+    }) -join '[\s\S]*'
+    return '\A' + $anyDepth + '\z'
+}
+
+# The paths a call names, relative to the project root: the file arguments of file tools and every
+# word of a command, quotes removed. Windows paths use backslashes and the globs slashes, so both
+# are compared with slashes, and the root without regard to case, as Windows compares paths.
+function Get-GateCandidates {
+    param($ToolInput, $Command, [string]$Root)
+    $words = @()
+    if ($null -ne $Command) {
+        $words = @($Command -split '\s+' | ForEach-Object { $_.Trim([char[]]@([char]34, [char]39)) })
+    }
+    $paths = @(@('file_path', 'notebook_path') | ForEach-Object { Get-JsonProperty $ToolInput $_ } | Where-Object { $_ -is [string] })
+    $rootPrefix = ($Root -replace '\\', '/') + '/'
+    # The comma keeps an empty list a list: unrolled, it would reach the caller as $null.
+    return , [string[]]@(($paths + $words) | ForEach-Object {
+        $candidate = $_ -replace '\\', '/'
+        if ($candidate.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $candidate = $candidate.Substring($rootPrefix.Length)
+        }
+        if ($candidate.StartsWith('./')) {
+            $candidate = $candidate.Substring(2)
+        }
+        $candidate
+    } | Where-Object { $_ -ne '' })
+}
+
+# The skills invoked in this session; without a session or a readable state, none counts.
+function Get-InvokedSkills {
+    $session = Get-HookField 'session_id'
+    if (-not (Test-PlainId $session)) {
+        return , [string[]]@()
+    }
+    $path = Get-SessionFile $session
+    try {
+        $lock = Enter-StateLock $path
+        try {
+            $document = Read-StateDocument $path
+        } finally {
+            Exit-StateLock $lock
+        }
+    } catch {
+        Write-HookError "no skill counts as invoked, because the session state cannot be read: $($_.Exception.Message)"
+        return , [string[]]@()
+    }
+    return , [string[]]@(Get-ObjectProperties (Get-JsonProperty $document 'skills') | ForEach-Object { $_.Name })
+}
+
+function Test-AnyPathMatches {
+    param([string[]]$Candidates, [string[]]$Patterns)
+    foreach ($candidate in $Candidates) {
+        foreach ($pattern in $Patterns) {
+            if (Test-GatePattern $candidate $pattern) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Test-GateDenies {
+    param($Gate, [string]$ToolName, $Command, [string[]]$Candidates, [string[]]$Skills)
+    if ((Get-JsonProperty $Gate 'tool') -cne $ToolName) {
+        return $false
+    }
+    if ((Test-HasProperty $Gate 'command_matches') -and
+        ($null -eq $Command -or -not (Test-GatePattern $Command (Get-JsonProperty $Gate 'command_matches')))) {
+        return $false
+    }
+    if (Test-HasProperty $Gate 'paths') {
+        $patterns = @(foreach ($glob in (Get-JsonProperty $Gate 'paths')) { ConvertTo-GlobPattern $glob })
+        if (-not (Test-AnyPathMatches $Candidates $patterns)) {
+            return $false
+        }
+    }
+    if (Test-HasProperty $Gate 'requires_skill') {
+        $skill = Get-JsonProperty $Gate 'requires_skill'
+        foreach ($invoked in $Skills) {
+            if ($invoked -ceq $skill -or $invoked.EndsWith(":$skill", [System.StringComparison]::Ordinal)) {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+
+# The message comes from the repository but reaches the model as hook output, so it is cleaned and
+# capped in code points like the project rule titles, without their trimming.
+function Format-GateMessage {
+    param([string]$Text)
+    $message = $Text -replace $HiddenTitleCharacters, ''
+    $codePoints = [System.Text.Encoding]::UTF32.GetBytes($message)
+    if ($codePoints.Length -gt 4 * $MaxGateMessageCharacters) {
+        return [System.Text.Encoding]::UTF32.GetString($codePoints, 0, 4 * $MaxGateMessageCharacters) + '...'
+    }
+    return $message
+}
+
+# The parsed gates of the project, or $null after reporting a file that cannot be used.
+function Read-ProjectGates {
+    param([string]$Path)
+    try {
+        $length = (New-Object System.IO.FileInfo($Path)).Length
+        $text = ''
+        if ($length -le $MaxGatesBytes) {
+            $text = Read-SharedText $Path
+        }
+    } catch {
+        Write-GatesIgnored 'it cannot be read'
+        return $null
+    }
+    if ($length -gt $MaxGatesBytes) {
+        Write-GatesIgnored "it is larger than $MaxGatesBytes bytes"
+        return $null
+    }
+    try {
+        $document = $text | ConvertFrom-Json
+    } catch {
+        Write-GatesIgnored 'it is not valid JSON'
+        return $null
+    }
+    # PowerShell 7 unwraps a one-element array, so the text tells an object from an array.
+    $gates = Get-JsonProperty $document 'gates'
+    if ($text -notmatch '^[ \t\r\n]*\{' -or $gates -isnot [array]) {
+        Write-GatesIgnored 'it is not a JSON object with a gates array'
+        return $null
+    }
+    return , $gates
+}
+
+# Why a gate of the project's gates file denies the tool call, or ''. This hook runs before every
+# tool call of every project, so a project without the file is left before any JSON is parsed.
+function Get-GateReason {
+    $root = Get-ProjectRoot
+    $path = [System.IO.Path]::Combine($root, '.unlazier', 'gates.json')
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return ''
+    }
+    $gates = Read-ProjectGates $path
+    if ($null -eq $gates) {
+        return ''
+    }
+    $toolInput = Get-JsonProperty $HookInput 'tool_input'
+    $command = Get-JsonProperty $toolInput 'command'
+    if ($command -isnot [string]) {
+        $command = $null
+    }
+    $candidates = Get-GateCandidates $toolInput $command $root
+    $skills = Get-InvokedSkills
+    $toolName = Get-HookField 'tool_name'
+    $count = [System.Math]::Min($gates.Count, $MaxGates)
+    for ($index = 0; $index -lt $count; $index++) {
+        $gate = $gates[$index]
+        if ((Test-WellFormedGate $gate) -and (Test-GateDenies $gate $toolName $command $candidates $skills)) {
+            return "Project gate (${GatesFile}): $(Format-GateMessage (Get-JsonProperty $gate 'deny'))"
+        }
+    }
+    return ''
+}
+
 function Test-HarnessAllowed {
     param([string]$EventName, [string]$Harness, [string[]]$Harnesses)
     if ($Harness -in $Harnesses) {
@@ -1082,6 +1306,12 @@ function Get-Context {
                 return $null
             }
             $text = Get-DispatchReason $Harness
+        }
+        'gate' {
+            if (-not (Test-HarnessAllowed $EventName $Harness @('claude'))) {
+                return $null
+            }
+            $text = Get-GateReason
         }
         'tool' {
             if (-not (Test-HarnessAllowed $EventName $Harness @('claude'))) {
@@ -1153,7 +1383,7 @@ function Format-HookOutput {
                     }
                     return "{`n  `"hookSpecificOutput`": {`n    `"hookEventName`": `"PostToolUse`",`n    `"additionalContext`": $value`n  }`n}`n"
                 }
-                'dispatch' {
+                { $_ -in @('dispatch', 'gate') } {
                     # No output lets the call through; a deny decision blocks it and tells the model why.
                     if ($Context -eq '') {
                         return ''
@@ -1216,7 +1446,7 @@ function Invoke-Main {
         exit (Wait-ForReset $Arguments[2])
     }
     if ($Arguments.Count -ne 2 -or $Arguments[1] -eq 'wait') {
-        [Console]::Error.WriteLine('Usage: inject.ps1 <harness> <prompt|compact|subagent|dispatch|tool|stop|agent-start|agent-stop>')
+        [Console]::Error.WriteLine('Usage: inject.ps1 <harness> <prompt|compact|subagent|dispatch|gate|tool|stop|agent-start|agent-stop>')
         [Console]::Error.WriteLine('       inject.ps1 claude wait <session id>')
         exit 2
     }
