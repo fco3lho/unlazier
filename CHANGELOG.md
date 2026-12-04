@@ -11,6 +11,7 @@ All notable changes to Unlazier (called Unlazier AI before version 2.1) are list
 - **Rule text at the step it governs (Claude Code):** the hook delivers the text of a rule with the step it governs, each at most once per turn: "Delegate by Criteria" plus the usage line after the first helper agent call of a turn; the "Commit Messages" section after a `git commit` command, where it arrives with the command's result and so serves to check and correct the commit, not to prevent it; and "Usage Is Not a Reason to Stop" when the waiting stop holds the turn. The text is read from the installed rule files at that moment.
 - **Project gates (Claude Code):** a project can declare rules that a hook enforces, in `.unlazier/gates.json` at its root. A new `PreToolUse` hook on every tool denies a call that matches a gate and tells the assistant why, for the assistant and for its helper agents. A gate names a `tool` and a `deny` message, and can add `command_matches` (a regular expression tested against the command), `paths` (glob patterns relative to the project root), and `requires_skill` (the gate stops denying once that skill was invoked in the session through the Skill tool). The file is read up to 64 KB and 50 gates, the message is cut to 300 characters and stripped of control characters, and a missing or invalid file, or an invalid gate, never blocks anything. The README section "Project Gates" has the details and the limits.
 - The hook after every tool call also repeats the usage line when the last one is 10 minutes old or more, not only when the band changes, so a long turn sees its usage move inside a band.
+- **Parallelism measurement:** `scripts/measure-parallelism.sh --since <date> [--until <date>]` totals, from the Claude Code transcripts, the tool calls and helper agent launches the assistant made in band 1, how many of its messages ran tools in parallel, and how often the waiting stop and the capacity line fired, so a period before a change can be compared with the period after it.
 
 ### Changed
 
@@ -24,6 +25,7 @@ All notable changes to Unlazier (called Unlazier AI before version 2.1) are list
 - The waiting stop now holds again for a helper agent that restarts with the same id.
 - In band 2, the message of the waiting stop no longer invites a launch that the gate would deny when a launch is already pending.
 - An unreadable session file no longer makes the band 2 gate deny.
+- **Helper agents that end without reporting it (Claude Code):** a helper agent stopped by an API error, a rate limit for example, never reports its end, so it stayed counted as running for up to 5 hours: it held turns and filled band 2, whose gate then denied every new helper agent. When the assistant ends its turn, the `Stop` hook now forgets the helper agents that Claude Code no longer lists as running background tasks.
 
 ## [2.5.0] - 2026-11-25
 

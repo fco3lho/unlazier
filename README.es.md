@@ -189,7 +189,7 @@ Los agentes auxiliares iniciados en una franja anterior siguen en ejecución has
 - Un hook en los agentes auxiliares bloquea los que la franja no permite, contando los que siguen en ejecución.
 - Un hook después de cada llamada a una herramienta, en el asistente y en sus agentes auxiliares, agrega la línea de uso cuando cambia la franja, o cuando la última tiene 10 minutos o más, y, en la franja 4, les indica a los agentes auxiliares que cierren su trabajo. En la mayoría de las llamadas no imprime nada y no gasta tokens.
 - En la franja 1, el mismo hook agrega una línea después de que el asistente inicia un agente auxiliar en segundo plano y eso deja exactamente uno en ejecución. La línea pregunta si hay trabajo independiente para otro agente auxiliar, o para la propia sesión, mientras ese sigue en ejecución. Nunca bloquea.
-- Un hook al final del turno impide que la franja 4 termine sin el proceso de espera y retiene el turno una vez cuando el asistente intenta terminarlo por motivos de uso en las franjas 2 y 3. En las franjas 1 a 3, también retiene el turno una vez cuando todavía hay agentes auxiliares en ejecución, para que el asistente busque trabajo independiente antes de esperar, y su mensaje trae entonces la regla "Usage Is Not a Reason to Stop" (el uso no es motivo para detenerse); los mismos agentes auxiliares nunca lo retienen dos veces.
+- Un hook al final del turno impide que la franja 4 termine sin el proceso de espera y retiene el turno una vez cuando el asistente intenta terminarlo por motivos de uso en las franjas 2 y 3. En las franjas 1 a 3, también retiene el turno una vez cuando todavía hay agentes auxiliares en ejecución, para que el asistente busque trabajo independiente antes de esperar, y su mensaje trae entonces la regla "Usage Is Not a Reason to Stop" (el uso no es motivo para detenerse); los mismos agentes auxiliares nunca lo retienen dos veces. También olvida los agentes auxiliares que Claude Code ya no lista como en ejecución, como uno detenido por un error de la API, que nunca avisa que terminó.
 
 En Codex CLI, el hook en los agentes auxiliares los bloquea en las franjas 3 y 4.
 
@@ -388,14 +388,15 @@ Estructura del repositorio:
 | `statusline/` | Barra de estado de Claude Code que guarda el uso para el recordatorio. |
 | `plugins/` | Plugins de OpenCode y Amp, que llaman al mismo script del hook. |
 | `install.sh`, `install.ps1` | Instaladores; cada herramienta es un adaptador dentro de una sola tabla. Los `uninstall.*` los llaman en modo de desinstalación. |
-| `scripts/` | `build-release-assets.sh` fija los instaladores y desinstaladores en la etiqueta de una versión y genera `SHA256SUMS`; `.github/workflows/release.yml` lo ejecuta y sube el resultado cuando se publica una versión. |
-| `tests/` | Pruebas del instalador, del hook y de los archivos de cada versión; `tests/fixtures/v1/` contiene archivos de la versión 1 para las pruebas de actualización. |
+| `scripts/` | `build-release-assets.sh` fija los instaladores y desinstaladores en la etiqueta de una versión y genera `SHA256SUMS`; `.github/workflows/release.yml` lo ejecuta y sube el resultado cuando se publica una versión. `measure-parallelism.sh --since <fecha> [--until <fecha>]` suma, a partir de las transcripciones de Claude Code, el trabajo que el asistente hizo en la franja 1 y cuánto de él corrió en paralelo; ejecútalo para el periodo anterior y el posterior a un cambio para compararlos. |
+| `tests/` | Pruebas del instalador, del hook, de los archivos de cada versión y de la medición; `tests/fixtures/v1/` contiene archivos de la versión 1 para las pruebas de actualización. |
 
 Ejecuta las pruebas:
 
 ```bash
 bash tests/install_test.sh        # Linux and macOS, needs jq
 bash tests/release_assets_test.sh # Linux and macOS
+bash tests/measure_parallelism_test.sh # Linux and macOS, needs jq
 ```
 
 ```powershell
