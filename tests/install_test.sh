@@ -1142,6 +1142,63 @@ test_waiting_stop_counts_as_the_gate() {
     fi
 }
 
+# Runs the Stop hook of session s1 while the given background tasks run (a JSON array, or any JSON
+# value to test a damaged field), with stop_hook_active as given or false.
+stop_with_tasks() {
+    claude_hook "$1" stop "$(stop_input "${3:-false}" 'Waiting.' | jq -c --argjson tasks "$2" '. + {background_tasks: $tasks}')"
+}
+
+# One background task as Claude Code lists it, a running subagent unless told otherwise.
+background_task() {
+    jq -cn --arg id "$1" --arg type "${2:-subagent}" --arg status "${3:-running}" \
+        '{id: $id, type: $type, status: $status, description: "work", agent_type: "general-purpose"}'
+}
+
+agent_ids() { jq -c '.agents | keys' "$1/.claude/unlazier/state/session-s1.json"; }
+
+test_stop_forgets_subagents_that_ended_unseen() {
+    local home
+    echo "the stop hook forgets subagents that ended without reporting it"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+
+    write_claude_usage "$home" 80 10
+    start_agent "$home" a1
+    start_agent "$home" a2
+    claude_hook "$home" tool '{"session_id":"s1","agent_id":"a1","agent_type":"Explore"}' >/dev/null
+    check "two subagents that never reported their end fill band 2" dispatch_denied "$home" t1
+    check "a stop with no background task lets the turn end" test -z "$(stop_with_tasks "$home" '[]')"
+    check "a stop with no background task forgets them" test "$(agent_ids "$home")" = '[]'
+    check "a forgotten subagent leaves no band record" json_has <(session_state "$home") '.announced | has("a1") | not'
+    check "the gate allows again once they are forgotten" dispatch_allowed "$home" t2
+
+    start_agent "$home" a3
+    start_agent "$home" a4
+    stop_with_tasks "$home" "[$(background_task a4)]" >/dev/null
+    check "a subagent still in the background tasks stays counted" test "$(agent_ids "$home")" = '["a4"]'
+    start_agent "$home" a5
+    stop_with_tasks "$home" "[$(background_task a4), $(background_task a5 subagent completed)]" >/dev/null
+    check "a subagent listed as completed is forgotten" test "$(agent_ids "$home")" = '["a4"]'
+    stop_with_tasks "$home" "[$(background_task a4 shell)]" >/dev/null
+    check "a task of another type does not keep a subagent" test "$(agent_ids "$home")" = '[]'
+
+    start_agent "$home" a6
+    claude_hook "$home" stop "$(stop_input false 'Waiting.')" >/dev/null
+    check "a stop without the list keeps the count" test "$(agent_ids "$home")" = '["a6"]'
+    stop_with_tasks "$home" '"damaged"' >/dev/null
+    check "a list that is not an array keeps the count" test "$(agent_ids "$home")" = '["a6"]'
+    claude_hook "$home" stop "$(stop_input false 'Waiting.' "$home/.devin/transcripts/s1.jsonl" \
+        | jq -c '. + {background_tasks: []}')" >/dev/null
+    check "another tool's stop keeps the count" test "$(agent_ids "$home")" = '["a6"]'
+    stop_with_tasks "$home" '[]' true >/dev/null
+    check "a stop already continued by the hook still forgets them" test "$(agent_ids "$home")" = '[]'
+
+    write_claude_usage "$home" 40 10
+    start_agent "$home" b1
+    check "a forgotten subagent no longer holds the turn in band 1" test -z "$(stop_with_tasks "$home" '[]')"
+}
+
 # Rewrites the session state of s1 with a jq program.
 edit_state() {
     local file="$1/.claude/unlazier/state/session-s1.json"
@@ -1860,6 +1917,7 @@ main() {
     test_stop_hook
     test_stop_hook_holds_a_waiting_stop
     test_waiting_stop_counts_as_the_gate
+    test_stop_forgets_subagents_that_ended_unseen
     test_tool_hook_refreshes_the_usage_line
     test_prompt_gives_the_full_reminder_once
     test_tool_hook_asks_for_work_beside_a_lone_launch

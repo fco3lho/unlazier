@@ -24,7 +24,8 @@
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
 #                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
-#                adds the rule against ending it over usage.
+#                adds the rule against ending it over usage. It first forgets the subagents that
+#                Claude Code no longer lists as running background tasks.
 #   agent-start, agent-stop
 #                (Claude Code) keep the count of running subagents that the gate reads in band 2.
 #   wait         (Claude Code) started by the agent in the background in band 4: sleeps once until
@@ -1212,14 +1213,55 @@ function Get-WaitingStopReason {
     return $reason
 }
 
-# Why the turn must go on, or '' to let it end. A stop the hook already continued always ends, so
-# the hook never holds a turn twice for the same reason.
-function Get-StopReason {
-    if ((Get-HookField 'stop_hook_active') -ceq 'true') {
-        return ''
+# The ids of the subagents Claude Code lists as running background tasks when the main agent ends
+# its turn, or $null when the hook input has no such list, as with older versions.
+function Get-RunningSubagentIds {
+    $tasks = Get-JsonProperty $HookInput 'background_tasks'
+    if ($tasks -isnot [array]) {
+        return $null
     }
+    return , [string[]]@($tasks | Where-Object {
+        ($_ -is [System.Management.Automation.PSCustomObject]) -and ((Get-JsonProperty $_ 'type') -ceq 'subagent') -and
+        ((Get-JsonProperty $_ 'status') -cnotin @('completed', 'failed', 'killed', 'stopped')) -and ((Get-JsonProperty $_ 'id') -is [string])
+    } | ForEach-Object { Get-JsonProperty $_ 'id' })
+}
+
+# When the main agent ends its turn, each of its subagents has either ended or gone to the
+# background, where Claude Code lists it. A subagent stopped by an API error never reports its end
+# and would stay counted for $MaxSubagentSeconds, holding turns and filling band 2, so the ones
+# missing from the list are forgotten. Without the list the count stays as it is.
+function Remove-EndedSubagents {
+    param([string]$Path)
+    $running = Get-RunningSubagentIds
+    if ($null -eq $running) {
+        return
+    }
+    try {
+        Edit-SessionState $Path {
+            param($state)
+            foreach ($agent in @($state.Agents.Keys)) {
+                if ($running -cnotcontains $agent) {
+                    $state.Agents.Remove($agent)
+                    $state.Announced.Remove($agent)
+                    $state.Held.Remove($agent)
+                    $state.Sections.Remove($agent)
+                }
+            }
+        }
+    } catch {
+        Write-HookError "the ended subagents were not forgotten: $($_.Exception.Message)"
+    }
+}
+
+# Why the turn must go on, or '' to let it end. A stop the hook already continued always ends, so
+# the hook never holds a turn twice for the same reason; it still forgets the ended subagents.
+function Get-StopReason {
     $session = Get-HookField 'session_id'
     if (-not (Test-PlainId $session) -or -not (Test-ClaudeCodeSession)) {
+        return ''
+    }
+    Remove-EndedSubagents (Get-SessionFile $session)
+    if ((Get-HookField 'stop_hook_active') -ceq 'true') {
         return ''
     }
     $usage = Get-UsageStatus 'claude'
