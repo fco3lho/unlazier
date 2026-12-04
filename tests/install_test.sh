@@ -1242,6 +1242,88 @@ test_statusline_upgrade() {
         ".statusLine.command == \"bash \\\"$home/.claude/unlazier/claude-statusline.sh\\\"\""
 }
 
+# Writes the usage file as an earlier status line run left it, with the given reset times.
+write_saved_usage() {
+    local home="$1" five_hour_resets_at="$2" weekly_resets_at="$3"
+    mkdir -p "$home/.claude/state"
+    jq -n --argjson five_hour_resets_at "$five_hour_resets_at" --argjson weekly_resets_at "$weekly_resets_at" '
+        {captured_at: ((now | floor) - 60),
+         five_hour: {used_percentage: 87, resets_at: $five_hour_resets_at},
+         seven_day: {used_percentage: 40, resets_at: $weekly_resets_at}}' > "$home/.claude/state/rate_limits.json"
+}
+
+# Runs the installed status line with the given rate_limits, as Claude Code sends them.
+run_statusline() {
+    local home="$1" rate_limits="$2"
+    jq -cn --argjson rate_limits "$rate_limits" '{rate_limits: $rate_limits}' \
+        | bash "$home/.claude/unlazier/claude-statusline.sh" >/dev/null
+}
+
+test_statusline_keeps_window_after_reset() {
+    local home now state_file weekly_only
+    echo "the status line keeps a window that has just reset until its next reading"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    now="$(date +%s)"
+    state_file="$home/.claude/state/rate_limits.json"
+    # Right after a window resets, Claude Code sends a payload without it.
+    weekly_only="$(jq -cn --argjson now "$now" '{seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+
+    write_saved_usage "$home" "$((now - 60))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window missing right after its saved reset is kept" json_has "$state_file" \
+        ".five_hour == {used_percentage: 87, resets_at: $((now - 60))}"
+    check "the other window and the capture time are the new ones" json_has "$state_file" \
+        ".seven_day.used_percentage == 41 and .captured_at >= $now"
+    check "the hook reads the kept window as 0%" \
+        test -n "$(bash "$home/.claude/unlazier/inject.sh" claude prompt | grep -F 'Usage: 5h 0% | weekly 41% ')"
+    run_statusline "$home" "$weekly_only"
+    check "the window is kept again while it stays missing" json_has "$state_file" \
+        ".five_hour == {used_percentage: 87, resets_at: $((now - 60))}"
+
+    write_saved_usage "$home" "$((now + 3600))" "$((now - 60))"
+    run_statusline "$home" "$(jq -cn --argjson now "$now" '{five_hour: {used_percentage: 13, resets_at: ($now + 3600)}}')"
+    check "the weekly window is kept the same way" json_has "$state_file" \
+        ".seven_day == {used_percentage: 40, resets_at: $((now - 60))} and .five_hour.used_percentage == 13"
+
+    write_saved_usage "$home" "$((now + 600))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window missing before its saved reset is saved as missing" json_has "$state_file" \
+        '(has("five_hour") | not) and .seven_day.used_percentage == 41'
+
+    write_saved_usage "$home" "$((now - 1000))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window whose reset passed more than 900 seconds ago is saved as missing" json_has "$state_file" \
+        '(has("five_hour") | not) and .seven_day.used_percentage == 41'
+
+    write_saved_usage "$home" "$((now - 60))" "$((now + 86400))"
+    run_statusline "$home" "$(jq -cn --argjson now "$now" '{five_hour: {used_percentage: 3, resets_at: ($now + 18000)},
+        seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+    check "a window in the payload replaces the saved one" json_has "$state_file" \
+        ".five_hour == {used_percentage: 3, resets_at: $((now + 18000))}"
+}
+
+test_statusline_saves_payload_without_saved_window() {
+    local home now state_file weekly_only
+    echo "the status line saves the payload as is when the saved file has no window to keep"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    now="$(date +%s)"
+    state_file="$home/.claude/state/rate_limits.json"
+    weekly_only="$(jq -cn --argjson now "$now" '{seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+
+    run_statusline "$home" "$weekly_only"
+    check "no saved file" json_has "$state_file" "del(.captured_at) == $weekly_only"
+
+    printf 'garbage' > "$state_file"
+    run_statusline "$home" "$weekly_only"
+    check "a saved file that is not JSON" json_has "$state_file" "del(.captured_at) == $weekly_only"
+
+    jq -n --argjson now "$now" '[{five_hour: {used_percentage: 87, resets_at: ($now - 60)}}]' > "$state_file"
+    run_statusline "$home" "$weekly_only"
+    check "a saved file that is not one JSON object" json_has "$state_file" "del(.captured_at) == $weekly_only"
+}
+
 main() {
     command -v jq >/dev/null 2>&1 || { echo "jq is required to run these tests" >&2; exit 1; }
     # Hook events read their input from standard input; a terminal or an open pipe would make
@@ -1280,6 +1362,8 @@ main() {
     test_statusline_saves_usage
     test_statusline_temporary_file_unpredictable
     test_statusline_upgrade
+    test_statusline_keeps_window_after_reset
+    test_statusline_saves_payload_without_saved_window
     test_cline_question_alert_filters_tools
     echo
     echo "$PASSED passed, $FAILED failed"

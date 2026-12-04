@@ -1639,6 +1639,110 @@ function Test-StatusLineUpgrade {
     }
 }
 
+# Writes the usage file as an earlier status line run left it, with the given reset times.
+function Write-SavedUsage {
+    param([string]$TestHome, [long]$FiveHourResetsAt, [long]$WeeklyResetsAt)
+    Write-TestJson (Join-TestPath $TestHome '.claude/state/rate_limits.json') ([pscustomobject]@{
+        captured_at = (Get-UnixNow) - 60
+        five_hour = [pscustomobject]@{ used_percentage = 87; resets_at = $FiveHourResetsAt }
+        seven_day = [pscustomobject]@{ used_percentage = 40; resets_at = $WeeklyResetsAt }
+    })
+}
+
+# Runs the installed status line with the given rate_limits, as Claude Code sends them.
+function Invoke-StatusLine {
+    param([string]$TestHome, $RateLimits)
+    $payload = ConvertTo-Json -Depth 10 -Compress -InputObject ([pscustomobject]@{ rate_limits = $RateLimits })
+    [void](Invoke-TestScript $TestHome (Join-TestPath $TestHome '.claude/unlazier/claude-statusline.ps1') @() $payload)
+}
+
+# True when the saved file holds only the capture time and the weekly window of the payload.
+function Test-SavedWeeklyOnly {
+    param([string]$Path, [long]$Now)
+    $saved = Read-TestJson $Path
+    return @($saved.PSObject.Properties).Count -eq 2 -and $null -ne $saved.captured_at -and
+        $saved.seven_day.used_percentage -eq 41 -and $saved.seven_day.resets_at -eq ($Now + 86400)
+}
+
+function Test-StatusLineKeepsWindowAfterReset {
+    Write-Host 'the status line keeps a window that has just reset until its next reading'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $now = Get-UnixNow
+    $stateFile = Join-TestPath $testHome '.claude/state/rate_limits.json'
+    # Right after a window resets, Claude Code sends a payload without it.
+    $weeklyOnly = [pscustomobject]@{ seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } }
+
+    Write-SavedUsage $testHome ($now - 60) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window missing right after its saved reset is kept' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 87 -and $saved.five_hour.resets_at -eq ($now - 60)
+    }
+    Assert-That 'the other window and the capture time are the new ones' {
+        $saved = Read-TestJson $stateFile
+        $saved.seven_day.used_percentage -eq 41 -and $saved.captured_at -ge $now
+    }
+    Assert-That 'the hook reads the kept window as 0%' {
+        (Get-LastLine (Invoke-Inject $testHome '.claude' 'claude' 'prompt')).Contains('Usage: 5h 0% | weekly 41% ')
+    }
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'the window is kept again while it stays missing' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 87 -and $saved.five_hour.resets_at -eq ($now - 60)
+    }
+
+    Write-SavedUsage $testHome ($now + 3600) ($now - 60)
+    Invoke-StatusLine $testHome ([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 13; resets_at = $now + 3600 } })
+    Assert-That 'the weekly window is kept the same way' {
+        $saved = Read-TestJson $stateFile
+        $saved.seven_day.used_percentage -eq 40 -and $saved.seven_day.resets_at -eq ($now - 60) -and
+            $saved.five_hour.used_percentage -eq 13
+    }
+
+    Write-SavedUsage $testHome ($now + 600) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window missing before its saved reset is saved as missing' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-SavedUsage $testHome ($now - 1000) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window whose reset passed more than 900 seconds ago is saved as missing' {
+        Test-SavedWeeklyOnly $stateFile $now
+    }
+
+    Write-SavedUsage $testHome ($now - 60) ($now + 86400)
+    Invoke-StatusLine $testHome ([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 3; resets_at = $now + 18000 }
+        seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } })
+    Assert-That 'a window in the payload replaces the saved one' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 3 -and $saved.five_hour.resets_at -eq ($now + 18000)
+    }
+}
+
+function Test-StatusLineSavesPayloadWithoutSavedWindow {
+    Write-Host 'the status line saves the payload as is when the saved file has no window to keep'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $now = Get-UnixNow
+    $stateFile = Join-TestPath $testHome '.claude/state/rate_limits.json'
+    $weeklyOnly = [pscustomobject]@{ seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } }
+
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'no saved file' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-TestFile $stateFile 'garbage'
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a saved file that is not JSON' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-TestJson $stateFile @([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 87; resets_at = $now - 60 }
+    })
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a saved file that is not one JSON object' { Test-SavedWeeklyOnly $stateFile $now }
+}
+
 $originalEnvironment = @{}
 foreach ($name in $IsolatedVariables) {
     $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -1676,6 +1780,8 @@ try {
     Test-StatusLineSavesUsage
     Test-StatusLineTemporaryFileUnpredictable
     Test-StatusLineUpgrade
+    Test-StatusLineKeepsWindowAfterReset
+    Test-StatusLineSavesPayloadWithoutSavedWindow
 } finally {
     foreach ($name in $IsolatedVariables) {
         [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name])

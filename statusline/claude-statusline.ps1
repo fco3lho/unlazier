@@ -18,6 +18,9 @@ $BarWidth = 10
 $FilledCharacter = [string][char]0x2588
 $EmptyCharacter = [string][char]0x2591
 $MiddleDot = [string][char]0x00B7
+$WindowNames = @('five_hour', 'seven_day')
+# How long after its reset a window missing from the payload still keeps its saved reading.
+$ResetGraceSeconds = 900
 
 function Get-JsonProperty {
     param($Object, [string]$Name)
@@ -25,6 +28,11 @@ function Get-JsonProperty {
         return , $Object.PSObject.Properties[$Name].Value
     }
     return $null
+}
+
+function Test-Number {
+    param($Value)
+    return ($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double]) -or ($Value -is [decimal])
 }
 
 function Format-Bar {
@@ -63,13 +71,54 @@ function Format-Window {
     return "${Label}: [$(Format-Bar ([double]$percent))] $rounded% $MiddleDot resets in $remaining"
 }
 
+# The file saved before, or $null when it is missing, unreadable, or not one JSON object: there is
+# then no window to keep.
+function Read-SavedRateLimits {
+    try {
+        $text = [System.IO.File]::ReadAllText($StateFile)
+        # PowerShell 7 unwraps a one-element array into its element, so the text tells an object
+        # from an array.
+        if ($text -notmatch '^[ \t\r\n]*\{') {
+            return $null
+        }
+        return $text | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+# True when the reset time of the window has passed, by the grace period at most.
+function Test-JustReset {
+    param($Window, [long]$Now)
+    $resetsAt = Get-JsonProperty $Window 'resets_at'
+    if (-not (Test-Number $resetsAt)) {
+        return $false
+    }
+    $secondsSinceReset = $Now - [double]$resetsAt
+    return $secondsSinceReset -ge 0 -and $secondsSinceReset -le $ResetGraceSeconds
+}
+
 # Two status lines can refresh at the same moment, so each writes its own temporary file, under
 # a name nobody can guess, and moves it into place in one step.
 function Save-RateLimits {
     param($RateLimits)
-    $snapshot = [ordered]@{ captured_at = [System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    $capturedAt = [System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $snapshot = [ordered]@{ captured_at = $capturedAt }
     foreach ($property in $RateLimits.PSObject.Properties) {
         $snapshot[$property.Name] = $property.Value
+    }
+    # Claude Code leaves a window out of the payload from its reset until the first response of
+    # the new window. Saved as missing, the window would read as unknown usage, and the hook would
+    # pace the session more strictly than its real 0% asks. So a window without a reading keeps
+    # the saved one while its reset time has passed, which the hook reads as 0%. The grace period
+    # keeps a window that stays missing from counting as 0% forever.
+    $saved = Read-SavedRateLimits
+    foreach ($name in $WindowNames) {
+        $hasReading = Test-Number (Get-JsonProperty (Get-JsonProperty $RateLimits $name) 'used_percentage')
+        $savedWindow = Get-JsonProperty $saved $name
+        if (-not $hasReading -and (Test-JustReset $savedWindow $capturedAt)) {
+            $snapshot[$name] = $savedWindow
+        }
     }
     $json = ConvertTo-Json -InputObject ([pscustomobject]$snapshot) -Depth 20 -Compress
     $stateFolder = Split-Path -Parent $StateFile
