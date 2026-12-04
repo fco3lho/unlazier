@@ -19,10 +19,12 @@
 #                the usage line when the band changed since that agent last heard it, or to the main
 #                agent when it last heard it USAGE_REFRESH_SECONDS ago, asks the main agent for work
 #                beside a lone background subagent in band 1, and tells subagents to wrap up in
-#                band 4.
+#                band 4. Once per turn it gives the rule that governs the step: delegation after
+#                the main agent's first Agent call, commit messages after a git commit.
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
-#                it ends the turn in bands 1 to 3 while subagents run.
+#                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
+#                adds the rule against ending it over usage.
 #   agent-start, agent-stop
 #                (Claude Code) keep the count of running subagents that the gate reads in band 2.
 #   wait         (Claude Code) started by the agent in the background in band 4: sleeps once until
@@ -64,6 +66,10 @@ MAX_RESERVATION_SECONDS=120
 # The main agent hears the usage line again after this long in the same band, so that a long turn
 # sees the percentages move.
 USAGE_REFRESH_SECONDS=600
+# A command that runs git commit: "git", any "-C <dir>" or "-c <key>=<value>" options, then the word
+# "commit", at the start of the command or of a line, or after &&, ; or |. A rare false positive
+# costs only one rule section.
+GIT_COMMIT_PATTERN='(^|&&|;|\||\n)\s*git(\s+-[Cc]\s+\S+)*\s+commit(\s|$)'
 # A stop message that gives usage as the reason, in English, Portuguese, and Spanish.
 USAGE_STOP_PATTERN='(5-hour|five-hour|weekly|usage) (window|limit)|rate limit|janela (de 5 horas|semanal|de uso)|limite (de uso|semanal)|ventana (de 5 horas|semanal|de uso)|l[ií]mite (de uso|semanal)'
 HOOK_INPUT=""
@@ -176,7 +182,8 @@ end
 # reservations: [<epoch of an allowed launch not started yet>], announced: {<"main" or agent id>:
 # <band last told>}, held: {<agent id>: true once a stop was held while it ran}, usage_told: <epoch
 # the main agent last heard the usage line, 0 for never>, reminded: <true once the session had the
-# full reminder>, waiter: {pid, until}}. Anything damaged starts over empty.
+# full reminder>, sections: {<"main" or agent id>: [<names of the rule sections given in the current
+# turn>]}, waiter: {pid, until}}. Anything damaged starts over empty.
 # shellcheck disable=SC2016
 STATE_PROGRAM='
 def current: (if type == "object" then . else {} end)
@@ -186,30 +193,39 @@ def current: (if type == "object" then . else {} end)
         then map(select(type == "number" and . > now - $max_reservation_age)) else [] end)
     | .announced = ((.announced // {}) | if type == "object" then . else {} end)
     | .held = ((.held // {}) | if type == "object" then . else {} end)
-    | .usage_told = (.usage_told | if type == "number" then . else 0 end);
+    | .usage_told = (.usage_told | if type == "number" then . else 0 end)
+    | .sections = ((.sections // {}) | if type == "object"
+        then map_values(if type == "array" then . else [] end) else {} end);
 '
 
-# The facts of a tool call that the tool event acts on, from the hook input: the tool name, and
-# whether the call launched a subagent in the background.
+# The facts of a tool call that the tool event acts on, from the hook input: the tool name, whether
+# the call launched a subagent in the background, and whether it ran git commit.
 # shellcheck disable=SC2016
 TOOL_CALL_PROGRAM='
 def field($name): if type == "object" then .[$name] else null end;
-{tool: .tool_name, launched: ((.tool_response | field("status")) == "async_launched")}
+{tool: .tool_name, launched: ((.tool_response | field("status")) == "async_launched"),
+ commit: (.tool_name == "Bash" and ((.tool_input | field("command")) | type == "string" and test($commit_pattern)))}
 '
 
 # What the tool event owes the agent, as words separated by spaces, from the session state and the
-# facts of the call: band when the band changed since the agent heard it, usage when the main agent
-# is due the usage line (after a band change, or when it last heard it USAGE_REFRESH_SECONDS ago),
-# and capacity when the main agent launched a subagent in the background in band 1 and it is the
-# only one counted, running or about to start. Empty when nothing is owed, the common case. The
-# state of a missing file has no usage_told, so it is due.
+# facts of the call: band when the band changed since the agent heard it; usage when the main agent
+# is due the usage line (after a band change, when it last heard it USAGE_REFRESH_SECONDS ago, or
+# with the delegate section); capacity when the main agent launched a subagent in the background
+# in band 1 and it is the only one counted, running or about to start; and the names of the rule
+# sections for the step not given in this turn: delegate after an Agent call of the main agent,
+# commit after a git commit. Empty when nothing is owed, the common case. The state of a missing
+# file has no usage_told, so it is due.
 # shellcheck disable=SC2016
 TOOL_OWED_PROGRAM='
 ((.announced[$key] // "none" | tostring) != ($band | tostring)) as $band_changed
+| ([if $key == "main" and $call.tool == "Agent" then "delegate" else empty end,
+    if $call.commit == true then "commit" else empty end] - (.sections[$key] // [])) as $sections
 | [if $band_changed then "band" else empty end,
-   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh) then "usage" else empty end,
+   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh or ($sections | index("delegate") != null))
+       then "usage" else empty end,
    if $key == "main" and $call.tool == "Agent" and $call.launched == true and $band == 1
        and (.agents | length) + (.reservations | length) == 1 then "capacity" else empty end]
+  + $sections
 | join(" ")
 '
 
@@ -219,6 +235,8 @@ TOOL_RECORD_PROGRAM='
 ($owed | split(" ")) as $owed
 | if $owed | index("band") then .announced[$key] = $band else . end
 | if $owed | index("usage") then .usage_told = now else . end
+| [$owed[] | select(. == "delegate" or . == "commit")] as $sections
+| if $sections == [] then . else .sections[$key] += $sections end
 '
 
 read_claude_usage() {
@@ -422,12 +440,14 @@ project_rules_line() {
 }
 
 # The prompt carries the usage line, so the main agent has heard the current band, and the full
-# reminder once. Succeeds when the session already had the full reminder. The caller holds the lock.
+# reminder once; it starts a turn of the main agent, which may hear the rule sections again.
+# Succeeds when the session already had the full reminder. The caller holds the lock.
 mark_prompt() {
     local file="$1" reminded
     reminded="$(read_state "$file" | jq '.reminded == true')" || return 1
     # shellcheck disable=SC2016  # jq program, not a shell expansion
-    write_state "$file" '.announced.main = $band | .usage_told = now | .reminded = true' --argjson band "$BAND" || return 1
+    write_state "$file" '.announced.main = $band | .usage_told = now | .reminded = true | .sections.main = []' \
+        --argjson band "$BAND" || return 1
     [ "$reminded" = true ]
 }
 
@@ -526,7 +546,8 @@ has_word() {
 
 # The facts of the tool call as JSON; a hook input they cannot be read from gives none.
 tool_call_facts() {
-    printf '%s' "$HOOK_INPUT" | jq -c "$TOOL_CALL_PROGRAM" 2>/dev/null || echo '{}'
+    printf '%s' "$HOOK_INPUT" | jq -c --arg commit_pattern "$GIT_COMMIT_PATTERN" "$TOOL_CALL_PROGRAM" 2>/dev/null \
+        || echo '{}'
 }
 
 # What the tool event owes the agent of the given key for the call of the given facts; reads the
@@ -546,11 +567,55 @@ claim_owed() {
     echo "$owed"
 }
 
-# The main agent hears the usage line, with the waiter command in band 4, and after a lone launch in
-# band 1 a question about work beside it. A subagent hears only band 4, its signal to wrap up; the
-# gate enforces the other bands.
+# The bullet of a Markdown rule file that starts with the given text, with its nested lines.
+rule_bullet() {
+    awk -v anchor="$2" 'found && !/^[ \t]/ { exit }
+        index($0, anchor) == 1 { found = 1 }
+        found { print }' "$1" 2>/dev/null
+}
+
+# The "## " section of a Markdown file with the given title, numbered or not, up to the next "## "
+# or "---" line.
+markdown_section() {
+    awk -v title="$2" 'found && /^(## |---)/ { exit }
+        /^## / { heading = substr($0, 4); sub(/^[0-9]+\. /, "", heading); found = (heading == title) }
+        found { print }' "$1" 2>/dev/null
+}
+
+# The text of a rule section, read from the installed rule files so that the hook holds no copy of
+# it; nothing when the file or its anchor is missing.
+section_text() {
+    local parallelism="$HARNESS_HOME/rules/unlazier-parallelism.md"
+    case "$1" in
+        delegate) rule_bullet "$parallelism" '- **Delegate by Criteria**' ;;
+        stop) rule_bullet "$parallelism" '- **Usage Is Not a Reason to Stop**' ;;
+        commit) markdown_section "$SCRIPT_DIR/AGENTS.md" 'Commit Messages' ;;
+        *)
+            echo "inject.sh: unknown rule section '$1'" >&2
+            return 1
+            ;;
+    esac
+}
+
+# A rule section under its header, or nothing when its text is missing.
+rule_for_step() {
+    local text
+    text="$(section_text "$1")"
+    [ -n "$text" ] || return 0
+    echo "Unlazier rule for this step:"
+    printf '%s\n' "$text"
+}
+
+# The rule sections for the step come first. The main agent hears the usage line, with the waiter
+# command in band 4, and after a lone launch in band 1 a question about work beside it. A subagent
+# hears only band 4, its signal to wrap up; the gate enforces the other bands.
 print_owed() {
-    local key="$1" session="$2" owed="$3"
+    local key="$1" session="$2" owed="$3" name
+    for name in delegate commit; do
+        if has_word "$name" "$owed"; then
+            rule_for_step "$name"
+        fi
+    done
     if [ "$key" != main ]; then
         if has_word band "$owed" && [ "$BAND" = 4 ]; then
             echo "$USAGE_TEXT. Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
@@ -572,7 +637,7 @@ print_owed() {
 
 # The usage line after any tool call, when the band changed since the agent last heard it or, for
 # the main agent, when it last heard it USAGE_REFRESH_SECONDS ago; the capacity question after a
-# lone background launch in band 1.
+# lone background launch in band 1; the rule sections that govern the step, once per turn.
 tool_context() {
     local session agent key file facts owed
     session="$(hook_field session_id)"
@@ -616,32 +681,39 @@ stop_blames_usage() {
         '(.last_assistant_message // "") | tostring | test($pattern; "i")' >/dev/null 2>&1
 }
 
-# Prints how many subagents are running and how many places the gate counts as taken, and marks the
-# running ones as held; fails when none of them is new since the last hold, so a session with
-# nothing else to do is not held again. The caller holds the lock.
+# Prints how many subagents are running, how many places the gate counts as taken, and whether the
+# stop rule section is still owed in this turn, then marks the running ones as held and the section
+# as given; fails when none of them is new since the last hold, so a session with nothing else to
+# do is not held again. The caller holds the lock.
 mark_waiting_stop() {
     local file="$1" counts
     counts="$(read_state "$file" | jq -r '.held as $held
         | if any(.agents | keys[]; $held[.] != true)
-          then "\(.agents | length) \((.agents | length) + (.reservations | length))" else "" end')" || return 1
+          then "\(.agents | length) \((.agents | length) + (.reservations | length)) \(.sections.main // [] | index("stop") == null)"
+          else "" end')" || return 1
     [ -n "$counts" ] || return 1
-    write_state "$file" '.held = (.agents | map_values(true))' || return 1
+    write_state "$file" '.held = (.agents | map_values(true)) | .sections.main = ((.sections.main // []) - ["stop"] + ["stop"])' \
+        || return 1
     echo "$counts"
 }
 
 # Why a turn that ends while subagents run must go on once, or nothing. In band 2 the message offers
 # a launch only while the gate would allow one, so it counts the places as reserve_subagent does.
+# The first hold of a turn adds the rule against ending it over usage.
 waiting_stop_reason() {
-    local file counts running taken action
+    local file counts running taken stop_owed action
     file="$(session_file "$1")"
     counts="$(with_lock "$file" mark_waiting_stop "$file")" || return 0
-    read -r running taken <<< "$counts"
+    read -r running taken stop_owed <<< "$counts"
     if [ "$BAND" = 1 ] || { [ "$BAND" = 2 ] && [ "$taken" -lt "$BAND_2_SUBAGENT_LIMIT" ]; }; then
         action="start or continue work that is independent of them"
     else
         action="continue, without starting a subagent, work in this session that is independent of them"
     fi
     echo "$USAGE_LINE $running subagent(s) still running. Before ending the turn, $action: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
+    if [ "$stop_owed" = true ]; then
+        section_text stop
+    fi
 }
 
 # Why the turn must go on, or nothing to let it end. A stop the hook already continued always ends,
@@ -689,7 +761,8 @@ count_subagent() {
     if [ "$event" = agent-start ]; then
         with_lock "$file" write_state "$file" '.agents[$agent] = now | .reservations |= .[1:]' --arg agent "$agent"
     else
-        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent], .held[$agent])' --arg agent "$agent"
+        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent], .held[$agent], .sections[$agent])' \
+            --arg agent "$agent"
     fi
     return 0
 }

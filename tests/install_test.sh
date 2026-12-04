@@ -1265,6 +1265,101 @@ test_tool_hook_asks_for_work_beside_a_lone_launch() {
     check "a lone launch in band 2 does not ask" test "$(capacity_questions "$home" async_launched)" = 0
 }
 
+# The tool hook input of a call of the given tool with the given JSON input, by the main agent or by
+# the given subagent.
+call_input() {
+    jq -cn --arg tool "$1" --argjson input "$2" --arg agent "${3:-}" '{session_id: "s1", tool_name: $tool,
+        tool_input: $input} + (if $agent == "" then {} else {agent_id: $agent} end)'
+}
+
+bash_input() { call_input Bash "$(jq -cn --arg command "$1" '{command: $command}')" "${2:-}"; }
+
+commit_rule_given() { tool_context "$1" "$(bash_input "$2" "$3")" | grep -q '^## .*Commit Messages$'; }
+no_commit_rule() { ! commit_rule_given "$@"; }
+
+test_rule_sections_at_their_step() {
+    local home header band_1_line output reason status
+    echo "the hook gives a rule section at the step it governs, once per turn"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+    header="Unlazier rule for this step:"
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    check "the parallelism rule has the delegation bullet" \
+        grep -q '^- \*\*Delegate by Criteria\*\*' "$REPO_DIR/rules/parallelism.md"
+    check "the parallelism rule has the bullet against stopping over usage" \
+        grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' "$REPO_DIR/rules/parallelism.md"
+    check "AGENTS.md has the Commit Messages section" grep -qE '^## ([0-9]+\. )?Commit Messages$' "$REPO_DIR/AGENTS.md"
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    output="$(tool_context "$home" "$(call_input Agent '{}')")"
+    check "the first Agent call of a turn gives the delegation rule under the header" \
+        test "$(head -n 1 <<< "$output")" = "$header"
+    check "the delegation rule starts with its bullet" grep -q '^- \*\*Delegate by Criteria\*\*' < <(sed -n 2p <<< "$output")
+    check "the delegation rule keeps its nested bullets" grep -qF -- '    - Do it yourself:' <<< "$output"
+    check "the delegation rule stops before the next bullet" test "$(grep -cF 'Read the Band' <<< "$output")" = 0
+    check "the usage line follows the delegation rule" test "$(tail -n 1 <<< "$output")" = "$band_1_line"
+    check "the second Agent call of the turn is silent" test -z "$(claude_hook "$home" tool "$(call_input Agent '{}')")"
+    check "a subagent's Agent call does not give it" test -z "$(claude_hook "$home" tool "$(call_input Agent '{}' a1)")"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    write_claude_usage "$home" 72 10
+    output="$(tool_context "$home" "$(call_input Agent '{}')")"
+    check "a new turn gives the delegation rule again" grep -q '^- \*\*Delegate by Criteria\*\*' <<< "$output"
+    check "a band change with the rule gives the usage line once" test "$(grep -c '^Usage:' <<< "$output")" = 1
+
+    output="$(tool_context "$home" "$(bash_input 'git commit -m "feat: x"')")"
+    check "a git commit gives the commit rule under the header" test "$(head -n 1 <<< "$output")" = "$header"
+    check "the commit rule starts with its heading" grep -q '^## .*Commit Messages$' < <(sed -n 2p <<< "$output")
+    check "the commit rule stops before the next section" \
+        test "$(grep -c -e '^---' -e 'Communication Brevity' -e '^Usage:' <<< "$output")" = 0
+    check "a second commit in the turn is silent" test -z "$(claude_hook "$home" tool "$(bash_input 'git commit --amend')")"
+    check "a subagent's commit gives the commit rule" commit_rule_given "$home" 'git commit -m x' a1
+    check "a subagent gets the commit rule once per run" no_commit_rule "$home" 'git commit -m x' a1
+    stop_agent "$home" a1
+    start_agent "$home" a1
+    check "a subagent that starts again gets it again" commit_rule_given "$home" 'git commit -m x' a1
+    check "git -C dir commit counts" commit_rule_given "$home" 'git -C /tmp/x commit -m x' r1
+    check "git -c key=value commit counts" commit_rule_given "$home" 'git -c user.name=x commit -m x' r2
+    check "a commit after && counts" commit_rule_given "$home" 'cd x && git commit -m x' r3
+    check "a commit after ; counts" commit_rule_given "$home" 'make; git commit -m x' r4
+    check "a commit after | counts" commit_rule_given "$home" 'printf x | git commit -F -' r5
+    check "a commit on a new line counts" commit_rule_given "$home" $'make\ngit commit -m x' r6
+    check "git commit-tree does not count" no_commit_rule "$home" 'git commit-tree abc' r7
+    check "gitcommit does not count" no_commit_rule "$home" 'gitcommit -m x' r8
+    check "git log does not count" no_commit_rule "$home" 'git log --oneline' r9
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    start_agent "$home" w1
+    reason="$(block_reason "$home")"
+    check "the first waiting stop of a turn keeps its reason on the first line" grep -qF 'still running' < <(head -n 1 <<< "$reason")
+    check "the first waiting stop of a turn adds the rule against stopping on a new line" \
+        grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' < <(sed -n 2p <<< "$reason")
+    start_agent "$home" w2
+    check "a second waiting stop in the turn does not repeat it" \
+        test "$(block_reason "$home" | grep -cF 'Usage Is Not a Reason to Stop')" = 0
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    start_agent "$home" w3
+    check "a new turn adds it again" grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' < <(block_reason "$home")
+
+    rm -f "$home/.claude/rules/unlazier-parallelism.md" "$home/.claude/unlazier/AGENTS.md"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    output="$(claude_hook "$home" tool "$(call_input Agent '{}')" 2>&1)"
+    status=$?
+    check "a missing rule file gives the usage line alone, without errors" \
+        test "$status $(jq -r '.hookSpecificOutput.additionalContext' <<< "$output" 2>&1)" = "0 $band_1_line"
+    check "a missing AGENTS.md gives nothing after a commit" \
+        test -z "$(claude_hook "$home" tool "$(bash_input 'git commit -m x')" 2>&1)"
+    start_agent "$home" w4
+    check "a missing rule file leaves the waiting stop reason alone" test "$(block_reason "$home" | wc -l | tr -d ' ')" = 1
+    printf '%s\n' '- **Other** text' > "$home/.claude/rules/unlazier-parallelism.md"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "a rule file without the anchor gives no rule" \
+        test "$(tool_context "$home" "$(call_input Agent '{}')" | grep -cF "$header")" = 0
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1731,6 +1826,7 @@ main() {
     test_tool_hook_refreshes_the_usage_line
     test_prompt_gives_the_full_reminder_once
     test_tool_hook_asks_for_work_beside_a_lone_launch
+    test_rule_sections_at_their_step
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
