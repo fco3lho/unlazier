@@ -13,8 +13,9 @@
 #                denies a call that a gate of the project's .unlazier/gates.json matches and
 #                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
-#                the usage line when the band changed since that agent last heard it, and tells
-#                subagents to wrap up in band 4.
+#                the usage line when the band changed since that agent last heard it, or to the main
+#                agent when it last heard it USAGE_REFRESH_SECONDS ago, and tells subagents to wrap
+#                up in band 4.
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
 #                it ends the turn in bands 1 to 3 while subagents run.
@@ -56,6 +57,9 @@ STATE_DIR="$SCRIPT_DIR/state"
 # start (the user can refuse its permission), so their places in the count expire.
 MAX_SUBAGENT_SECONDS=18000
 MAX_RESERVATION_SECONDS=120
+# The main agent hears the usage line again after this long in the same band, so that a long turn
+# sees the percentages move.
+USAGE_REFRESH_SECONDS=600
 # A stop message that gives usage as the reason, in English, Portuguese, and Spanish.
 USAGE_STOP_PATTERN='(5-hour|five-hour|weekly|usage) (window|limit)|rate limit|janela (de 5 horas|semanal|de uso)|limite (de uso|semanal)|ventana (de 5 horas|semanal|de uso)|l[ií]mite (de uso|semanal)'
 HOOK_INPUT=""
@@ -166,8 +170,9 @@ end
 
 # The session state with expired entries dropped: {agents: {<agent id>: <start epoch>},
 # reservations: [<epoch of an allowed launch not started yet>], announced: {<"main" or agent id>:
-# <band last told>}, held: {<agent id>: true once a stop was held while it ran}, waiter: {pid,
-# until}}. Anything damaged starts over empty.
+# <band last told>}, held: {<agent id>: true once a stop was held while it ran}, usage_told: <epoch
+# the main agent last heard the usage line, 0 for never>, waiter: {pid, until}}. Anything damaged
+# starts over empty.
 # shellcheck disable=SC2016
 STATE_PROGRAM='
 def current: (if type == "object" then . else {} end)
@@ -176,7 +181,28 @@ def current: (if type == "object" then . else {} end)
     | .reservations = ((.reservations // []) | if type == "array"
         then map(select(type == "number" and . > now - $max_reservation_age)) else [] end)
     | .announced = ((.announced // {}) | if type == "object" then . else {} end)
-    | .held = ((.held // {}) | if type == "object" then . else {} end);
+    | .held = ((.held // {}) | if type == "object" then . else {} end)
+    | .usage_told = (.usage_told | if type == "number" then . else 0 end);
+'
+
+# What the tool event owes the agent, as words separated by spaces, from the session state: band
+# when the band changed since the agent heard it, and usage when the main agent is due the usage
+# line (after a band change, or when it last heard it USAGE_REFRESH_SECONDS ago). Empty when
+# nothing is owed, the common case. The state of a missing file has no usage_told, so it is due.
+# shellcheck disable=SC2016
+TOOL_OWED_PROGRAM='
+((.announced[$key] // "none" | tostring) != ($band | tostring)) as $band_changed
+| [if $band_changed then "band" else empty end,
+   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh) then "usage" else empty end]
+| join(" ")
+'
+
+# Records in the session state what the tool event gives the agent.
+# shellcheck disable=SC2016
+TOOL_RECORD_PROGRAM='
+($owed | split(" ")) as $owed
+| if $owed | index("band") then .announced[$key] = $band else . end
+| if $owed | index("usage") then .usage_told = now else . end
 '
 
 read_claude_usage() {
@@ -392,7 +418,7 @@ remember_main_band() {
     fi
     file="$(session_file "$session")"
     # shellcheck disable=SC2016  # jq program, not a shell expansion
-    with_lock "$file" write_state "$file" '.announced.main = $band' --argjson band "$BAND" || true
+    with_lock "$file" write_state "$file" '.announced.main = $band | .usage_told = now' --argjson band "$BAND" || true
     find "$STATE_DIR" -maxdepth 1 -name 'session-*' -mtime +7 -exec rm -rf {} + 2>/dev/null
     return 0
 }
@@ -441,18 +467,53 @@ dispatch_reason() {
     esac
 }
 
-# Records the band told to an agent; fails when that agent already heard it. The caller holds the lock.
-record_band() {
-    local file="$1" key="$2" band="$3"
-    [ "$(read_state "$file" | jq -r --arg key "$key" '.announced[$key] // "none" | tostring')" != "$band" ] || return 1
-    # shellcheck disable=SC2016  # jq program, not a shell expansion
-    write_state "$file" '.announced[$key] = $band' --arg key "$key" --argjson band "$band"
+# Succeeds when the list of words separated by spaces holds the word.
+has_word() {
+    case " $2 " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
-# The usage line, after any tool call, when the band changed since the agent last heard it. A
-# subagent hears only band 4, its signal to wrap up; the gate enforces the other bands.
+# What the tool event owes the agent of the given key; reads the session state on standard input.
+owed_by_tool() {
+    jq -r --arg key "$1" --argjson band "$BAND" --argjson refresh "$USAGE_REFRESH_SECONDS" "$TOOL_OWED_PROGRAM"
+}
+
+# Prints what the tool event owes the agent and records it, so that the hooks of parallel tool calls
+# give each line once; fails when nothing is owed. The caller holds the lock.
+claim_owed() {
+    local file="$1" key="$2" owed
+    owed="$(read_state "$file" | owed_by_tool "$key")" || return 1
+    [ -n "$owed" ] || return 1
+    write_state "$file" "$TOOL_RECORD_PROGRAM" --arg owed "$owed" --arg key "$key" --argjson band "$BAND" || return 1
+    echo "$owed"
+}
+
+# The main agent hears the usage line, with the waiter command in band 4. A subagent hears only
+# band 4, its signal to wrap up; the gate enforces the other bands.
+print_owed() {
+    local key="$1" session="$2" owed="$3"
+    if [ "$key" != main ]; then
+        if has_word band "$owed" && [ "$BAND" = 4 ]; then
+            echo "$USAGE_TEXT. Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
+        fi
+        return 0
+    fi
+    if has_word usage "$owed"; then
+        echo "$USAGE_LINE"
+        if [ "$BAND" = 4 ]; then
+            waiter_instruction "$session"
+            echo
+        fi
+    fi
+    return 0
+}
+
+# The usage line after any tool call, when the band changed since the agent last heard it or, for
+# the main agent, when it last heard it USAGE_REFRESH_SECONDS ago.
 tool_context() {
-    local session agent key file
+    local session agent key file owed
     session="$(hook_field session_id)"
     agent="$(hook_field agent_id)"
     is_plain_id "$session" || return 0
@@ -463,20 +524,10 @@ tool_context() {
     fi
     file="$(session_file "$session")"
     load_usage claude
-    # An unchanged band, the common case, needs no lock.
-    if [ "$(read_state "$file" | jq -r --arg key "$key" '.announced[$key] // "none" | tostring')" = "$BAND" ]; then
-        return 0
-    fi
-    with_lock "$file" record_band "$file" "$key" "$BAND" || return 0
-    if [ "$key" = main ]; then
-        echo "$USAGE_LINE"
-        if [ "$BAND" = 4 ]; then
-            waiter_instruction "$session"
-        fi
-    elif [ "$BAND" = 4 ]; then
-        echo "$USAGE_TEXT. Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
-    fi
-    return 0
+    # Nothing owed, the common case, needs no lock.
+    [ -n "$(read_state "$file" | owed_by_tool "$key")" ] || return 0
+    owed="$(with_lock "$file" claim_owed "$file" "$key")" || return 0
+    print_owed "$key" "$session" "$owed"
 }
 
 waiter_is_running() {

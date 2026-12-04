@@ -1141,6 +1141,46 @@ test_waiting_stop_counts_as_the_gate() {
     fi
 }
 
+# Rewrites the session state of s1 with a jq program.
+edit_state() {
+    local file="$1/.claude/unlazier/state/session-s1.json"
+    jq "$2" "$file" > "$file.edited" && mv "$file.edited" "$file"
+}
+
+test_tool_hook_refreshes_the_usage_line() {
+    local home band_1_line
+    echo "the tool hook repeats the usage line to the main agent after ten minutes"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "the prompt records when the main agent heard the usage line" json_has <(session_state "$home") \
+        'now - .usage_told | . >= 0 and . < 60'
+    edit_state "$home" '.usage_told = now - 590'
+    check "a usage line heard less than ten minutes ago is not repeated" \
+        test -z "$(claude_hook "$home" tool '{"session_id":"s1"}')"
+    edit_state "$home" '.usage_told = now - 600'
+    check "a usage line heard ten minutes ago is repeated in the same band" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    check "the repeated line restarts the ten minutes" test -z "$(claude_hook "$home" tool '{"session_id":"s1"}')"
+    edit_state "$home" 'del(.usage_told)'
+    check "no record of the usage line counts as due" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    edit_state "$home" '.usage_told = "oops"'
+    check "a record that is not a number counts as missing" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    edit_state "$home" '.usage_told = now - 600'
+    check "a subagent below band 4 does not hear the refresh" \
+        test -z "$(claude_hook "$home" tool '{"session_id":"s1","agent_id":"a1","agent_type":"Explore"}')"
+    write_claude_usage "$home" 72 10
+    edit_state "$home" '.usage_told = now - 300'
+    check "a band change says the usage line once" \
+        test "$(tool_context "$home" '{"session_id":"s1"}' | grep -c '^Usage:')" = 1
+    check "a band change restarts the ten minutes" json_has <(session_state "$home") '(now - .usage_told) < 60'
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1604,6 +1644,7 @@ main() {
     test_stop_hook
     test_stop_hook_holds_a_waiting_stop
     test_waiting_stop_counts_as_the_gate
+    test_tool_hook_refreshes_the_usage_line
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
