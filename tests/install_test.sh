@@ -1360,6 +1360,40 @@ test_rule_sections_at_their_step() {
         test "$(tool_context "$home" "$(call_input Agent '{}')" | grep -cF "$header")" = 0
 }
 
+# The tool hook input of a Skill call with the given JSON skill value.
+skill_input() { call_input Skill "$(jq -cn --argjson skill "$1" '{skill: $skill}')" "${2:-}"; }
+
+test_tool_hook_records_skills() {
+    local home skill
+    echo "the tool hook records the skills that agents invoke"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "a skill call is silent" test -z "$(claude_hook "$home" tool "$(skill_input '"superpowers:brainstorming"')")"
+    check "the main agent's skill is recorded" json_has <(session_state "$home") '.skills["superpowers:brainstorming"] == true'
+    claude_hook "$home" tool "$(skill_input '"review"' a1)" >/dev/null
+    check "a subagent's skill is recorded" json_has <(session_state "$home") '.skills.review == true'
+    for skill in '""' 42 '["review"]' "\"$(repeat_text a 129)\""; do
+        claude_hook "$home" tool "$(skill_input "$skill")" >/dev/null
+    done
+    claude_hook "$home" tool "$(call_input Read '{"skill":"read"}')" >/dev/null
+    check "empty, non-string, too long, and non-Skill names are not recorded" json_has <(session_state "$home") \
+        '.skills | keys == ["review", "superpowers:brainstorming"]'
+    claude_hook "$home" tool "$(skill_input "\"$(repeat_text b 128)\"")" >/dev/null
+    check "a name of 128 characters is recorded" json_has <(session_state "$home") '.skills | length == 3'
+
+    edit_state "$home" '.skills = ["x"] | .sections = {main: "x", a1: ["commit"]}'
+    claude_hook "$home" tool "$(skill_input '"again"')" >/dev/null
+    check "damaged skills start over empty" json_has <(session_state "$home") '.skills == {again: true}'
+    check "a damaged list of sections counts as empty" json_has <(session_state "$home") \
+        '.sections == {main: [], a1: ["commit"]}'
+    edit_state "$home" '.sections = "x"'
+    claude_hook "$home" tool "$(skill_input '"later"')" >/dev/null
+    check "damaged sections start over empty" json_has <(session_state "$home") '.sections == {}'
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1827,6 +1861,7 @@ main() {
     test_prompt_gives_the_full_reminder_once
     test_tool_hook_asks_for_work_beside_a_lone_launch
     test_rule_sections_at_their_step
+    test_tool_hook_records_skills
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload

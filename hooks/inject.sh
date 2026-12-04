@@ -20,7 +20,8 @@
 #                agent when it last heard it USAGE_REFRESH_SECONDS ago, asks the main agent for work
 #                beside a lone background subagent in band 1, and tells subagents to wrap up in
 #                band 4. Once per turn it gives the rule that governs the step: delegation after
-#                the main agent's first Agent call, commit messages after a git commit.
+#                the main agent's first Agent call, commit messages after a git commit. It also
+#                records in the session state the skills that agents invoke.
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
 #                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
@@ -70,6 +71,7 @@ USAGE_REFRESH_SECONDS=600
 # "commit", at the start of the command or of a line, or after &&, ; or |. A rare false positive
 # costs only one rule section.
 GIT_COMMIT_PATTERN='(^|&&|;|\||\n)\s*git(\s+-[Cc]\s+\S+)*\s+commit(\s|$)'
+MAX_SKILL_NAME_CHARACTERS=128
 # A stop message that gives usage as the reason, in English, Portuguese, and Spanish.
 USAGE_STOP_PATTERN='(5-hour|five-hour|weekly|usage) (window|limit)|rate limit|janela (de 5 horas|semanal|de uso)|limite (de uso|semanal)|ventana (de 5 horas|semanal|de uso)|l[ií]mite (de uso|semanal)'
 HOOK_INPUT=""
@@ -183,7 +185,8 @@ end
 # <band last told>}, held: {<agent id>: true once a stop was held while it ran}, usage_told: <epoch
 # the main agent last heard the usage line, 0 for never>, reminded: <true once the session had the
 # full reminder>, sections: {<"main" or agent id>: [<names of the rule sections given in the current
-# turn>]}, waiter: {pid, until}}. Anything damaged starts over empty.
+# turn>]}, skills: {<name of a skill an agent invoked>: true}, waiter: {pid, until}}. Anything
+# damaged starts over empty.
 # shellcheck disable=SC2016
 STATE_PROGRAM='
 def current: (if type == "object" then . else {} end)
@@ -195,16 +198,21 @@ def current: (if type == "object" then . else {} end)
     | .held = ((.held // {}) | if type == "object" then . else {} end)
     | .usage_told = (.usage_told | if type == "number" then . else 0 end)
     | .sections = ((.sections // {}) | if type == "object"
-        then map_values(if type == "array" then . else [] end) else {} end);
+        then map_values(if type == "array" then . else [] end) else {} end)
+    | .skills = ((.skills // {}) | if type == "object" then . else {} end);
 '
 
 # The facts of a tool call that the tool event acts on, from the hook input: the tool name, whether
-# the call launched a subagent in the background, and whether it ran git commit.
+# the call launched a subagent in the background, whether it ran git commit, and the name of the
+# skill it invoked (null for none, an empty name, or one longer than MAX_SKILL_NAME_CHARACTERS).
 # shellcheck disable=SC2016
 TOOL_CALL_PROGRAM='
 def field($name): if type == "object" then .[$name] else null end;
 {tool: .tool_name, launched: ((.tool_response | field("status")) == "async_launched"),
- commit: (.tool_name == "Bash" and ((.tool_input | field("command")) | type == "string" and test($commit_pattern)))}
+ commit: (.tool_name == "Bash" and ((.tool_input | field("command")) | type == "string" and test($commit_pattern))),
+ skill: ((.tool_input | field("skill")) as $skill
+     | if .tool_name == "Skill" and ($skill | type) == "string" and ($skill | length) > 0
+         and ($skill | length) <= $max_skill then $skill else null end)}
 '
 
 # What the tool event owes the agent, as words separated by spaces, from the session state and the
@@ -213,8 +221,8 @@ def field($name): if type == "object" then .[$name] else null end;
 # with the delegate section); capacity when the main agent launched a subagent in the background
 # in band 1 and it is the only one counted, running or about to start; and the names of the rule
 # sections for the step not given in this turn: delegate after an Agent call of the main agent,
-# commit after a git commit. Empty when nothing is owed, the common case. The state of a missing
-# file has no usage_told, so it is due.
+# commit after a git commit; and skill for a skill not recorded yet. Empty when nothing is owed, the
+# common case. The state of a missing file has no usage_told, so it is due.
 # shellcheck disable=SC2016
 TOOL_OWED_PROGRAM='
 ((.announced[$key] // "none" | tostring) != ($band | tostring)) as $band_changed
@@ -226,10 +234,11 @@ TOOL_OWED_PROGRAM='
    if $key == "main" and $call.tool == "Agent" and $call.launched == true and $band == 1
        and (.agents | length) + (.reservations | length) == 1 then "capacity" else empty end]
   + $sections
+  + [if $call.skill != null and .skills[$call.skill] != true then "skill" else empty end]
 | join(" ")
 '
 
-# Records in the session state what the tool event gives the agent.
+# Records in the session state what the tool event gives the agent, and the skill it invoked.
 # shellcheck disable=SC2016
 TOOL_RECORD_PROGRAM='
 ($owed | split(" ")) as $owed
@@ -237,6 +246,7 @@ TOOL_RECORD_PROGRAM='
 | if $owed | index("usage") then .usage_told = now else . end
 | [$owed[] | select(. == "delegate" or . == "commit")] as $sections
 | if $sections == [] then . else .sections[$key] += $sections end
+| if $owed | index("skill") then .skills[$call.skill] = true else . end
 '
 
 read_claude_usage() {
@@ -546,8 +556,8 @@ has_word() {
 
 # The facts of the tool call as JSON; a hook input they cannot be read from gives none.
 tool_call_facts() {
-    printf '%s' "$HOOK_INPUT" | jq -c --arg commit_pattern "$GIT_COMMIT_PATTERN" "$TOOL_CALL_PROGRAM" 2>/dev/null \
-        || echo '{}'
+    printf '%s' "$HOOK_INPUT" | jq -c --arg commit_pattern "$GIT_COMMIT_PATTERN" \
+        --argjson max_skill "$MAX_SKILL_NAME_CHARACTERS" "$TOOL_CALL_PROGRAM" 2>/dev/null || echo '{}'
 }
 
 # What the tool event owes the agent of the given key for the call of the given facts; reads the
@@ -563,7 +573,8 @@ claim_owed() {
     local file="$1" key="$2" facts="$3" owed
     owed="$(read_state "$file" | owed_by_tool "$key" "$facts")" || return 1
     [ -n "$owed" ] || return 1
-    write_state "$file" "$TOOL_RECORD_PROGRAM" --arg owed "$owed" --arg key "$key" --argjson band "$BAND" || return 1
+    write_state "$file" "$TOOL_RECORD_PROGRAM" --arg owed "$owed" --arg key "$key" --argjson band "$BAND" \
+        --argjson call "$facts" || return 1
     echo "$owed"
 }
 
@@ -637,7 +648,8 @@ print_owed() {
 
 # The usage line after any tool call, when the band changed since the agent last heard it or, for
 # the main agent, when it last heard it USAGE_REFRESH_SECONDS ago; the capacity question after a
-# lone background launch in band 1; the rule sections that govern the step, once per turn.
+# lone background launch in band 1; the rule sections that govern the step, once per turn. Records
+# the skill the call invoked.
 tool_context() {
     local session agent key file facts owed
     session="$(hook_field session_id)"
