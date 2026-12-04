@@ -1,5 +1,5 @@
 Unlazier rules are active for this session.
-- Assumptions are stated explicitly; unclear requests get one question at a time, with a recommended answer.
+- Assumptions are stated explicitly; unclear requests get one question at a time, with a recommended answer; independent decisions go together only when the user or the project asks.
 - Changes use the minimum code that solves the request, with no speculative abstractions.
 - Edits touch only lines that trace to the request and match the existing style.
 - Work has success criteria and is verified before it is reported as done.
