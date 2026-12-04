@@ -288,10 +288,13 @@ is_plain_id() {
 session_file() { printf '%s/session-%s.json' "$STATE_DIR" "$1"; }
 
 # The file is slurped so that an empty file, left by a full disk for example, reads as empty state.
-# jq still prints the empty state for a missing file before failing, so that case is handled first.
+# jq still prints the empty state for a file it cannot open before failing, so its output is printed
+# only when it succeeds: callers always get exactly one document.
 read_state() {
-    if [ -f "$1" ] && jq -cs --argjson max_agent_age "$MAX_SUBAGENT_SECONDS" \
-        --argjson max_reservation_age "$MAX_RESERVATION_SECONDS" "$STATE_PROGRAM .[0] | current" "$1" 2>/dev/null; then
+    local state
+    if [ -f "$1" ] && state="$(jq -cs --argjson max_agent_age "$MAX_SUBAGENT_SECONDS" \
+        --argjson max_reservation_age "$MAX_RESERVATION_SECONDS" "$STATE_PROGRAM .[0] | current" "$1" 2>/dev/null)"; then
+        printf '%s\n' "$state"
         return 0
     fi
     echo '{"agents":{},"reservations":[],"announced":{}}'
@@ -500,28 +503,32 @@ stop_blames_usage() {
         '(.last_assistant_message // "") | tostring | test($pattern; "i")' >/dev/null 2>&1
 }
 
-# Prints how many subagents are running and marks them as held; fails when none of them is new since
-# the last hold, so a session with nothing else to do is not held again. The caller holds the lock.
+# Prints how many subagents are running and how many places the gate counts as taken, and marks the
+# running ones as held; fails when none of them is new since the last hold, so a session with
+# nothing else to do is not held again. The caller holds the lock.
 mark_waiting_stop() {
-    local file="$1" count
-    count="$(read_state "$file" | jq '.held as $held
-        | if any(.agents | keys[]; $held[.] != true) then .agents | length else 0 end')" || return 1
-    [ "$count" -gt 0 ] || return 1
+    local file="$1" counts
+    counts="$(read_state "$file" | jq -r '.held as $held
+        | if any(.agents | keys[]; $held[.] != true)
+          then "\(.agents | length) \((.agents | length) + (.reservations | length))" else "" end')" || return 1
+    [ -n "$counts" ] || return 1
     write_state "$file" '.held = (.agents | map_values(true))' || return 1
-    echo "$count"
+    echo "$counts"
 }
 
-# Why a turn that ends while subagents run must go on once, or nothing.
+# Why a turn that ends while subagents run must go on once, or nothing. In band 2 the message offers
+# a launch only while the gate would allow one, so it counts the places as reserve_subagent does.
 waiting_stop_reason() {
-    local file count action
+    local file counts running taken action
     file="$(session_file "$1")"
-    count="$(with_lock "$file" mark_waiting_stop "$file")" || return 0
-    if [ "$BAND" = 1 ] || { [ "$BAND" = 2 ] && [ "$count" -lt "$BAND_2_SUBAGENT_LIMIT" ]; }; then
+    counts="$(with_lock "$file" mark_waiting_stop "$file")" || return 0
+    read -r running taken <<< "$counts"
+    if [ "$BAND" = 1 ] || { [ "$BAND" = 2 ] && [ "$taken" -lt "$BAND_2_SUBAGENT_LIMIT" ]; }; then
         action="start or continue work that is independent of them"
     else
         action="continue, without starting a subagent, work in this session that is independent of them"
     fi
-    echo "$USAGE_LINE $count subagent(s) still running. Before ending the turn, $action: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
+    echo "$USAGE_LINE $running subagent(s) still running. Before ending the turn, $action: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
 }
 
 # Why the turn must go on, or nothing to let it end. A stop the hook already continued always ends,
@@ -569,7 +576,7 @@ count_subagent() {
     if [ "$event" = agent-start ]; then
         with_lock "$file" write_state "$file" '.agents[$agent] = now | .reservations |= .[1:]' --arg agent "$agent"
     else
-        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent])' --arg agent "$agent"
+        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent], .held[$agent])' --arg agent "$agent"
     fi
     return 0
 }

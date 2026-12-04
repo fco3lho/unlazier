@@ -1085,6 +1085,62 @@ test_stop_hook_holds_a_waiting_stop() {
     chmod u+w "$home/.claude/unlazier/state"
 }
 
+stop_agent() { claude_hook "$1" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"$2\"}"; }
+
+test_waiting_stop_counts_as_the_gate() {
+    local home state reason
+    echo "the waiting stop counts subagents as the gate does and forgets the ended ones"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+    state="$home/.claude/unlazier/state/session-s1.json"
+
+    write_claude_usage "$home" 80 10
+    start_agent "$home" a1
+    check "band 2 with one running asks to start or continue work" grep -qF 'start or continue work' < <(block_reason "$home")
+    start_agent "$home" a2
+    check "band 2 with two running asks for work without a new subagent" \
+        grep -qF 'without starting a subagent' < <(block_reason "$home")
+    rm -f "$state"
+    start_agent "$home" a1
+    claude_hook "$home" dispatch "$(dispatch_input t1)"
+    check "band 2 with one running and one launch allowed asks for work without a new subagent" \
+        grep -qF 'without starting a subagent' < <(block_reason "$home")
+
+    rm -f "$state"
+    write_claude_usage "$home" 40 10
+    start_agent "$home" a1
+    stop_agent "$home" a1
+    check "a subagent that ended does not hold the turn" test -z "$(waiting_stop "$home")"
+    start_agent "$home" a1
+    waiting_stop "$home" >/dev/null
+    stop_agent "$home" a1
+    start_agent "$home" a1
+    check "a subagent id that starts again holds the turn again" is_blocked < <(waiting_stop "$home")
+
+    write_claude_usage "$home" 96 10
+    start_agent "$home" a2
+    reason="$(block_reason "$home")"
+    check "band 4 with a subagent running asks for the waiter" grep -qF "inject.sh\" claude wait s1" <<< "$reason"
+    check "band 4 with a subagent running does not ask for independent work" \
+        test "$(grep -cF 'still running' <<< "$reason")" = 0
+
+    write_claude_usage "$home" 80 10
+    reason="$(claude_hook "$home" stop "$(stop_input false 'I stopped because of the usage limit.')" | jq -r '.reason')"
+    check "band 2 answers a stop that cites usage with a subagent running" \
+        grep -qF 'Usage is not a reason to end the turn in band 2' <<< "$reason"
+    check "a stop that cites usage is not answered as a waiting stop" \
+        test "$(grep -cF 'still running' <<< "$reason")" = 0
+
+    # Root reads any file, so the scenario cannot be built.
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$state"
+        check "an unreadable session file lets the turn end without output or errors" \
+            test -z "$(waiting_stop "$home" 2>&1)"
+        check "an unreadable session file allows a launch in band 2" dispatch_allowed "$home" t2
+    fi
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1547,6 +1603,7 @@ main() {
     test_tool_hook_announces_band_changes
     test_stop_hook
     test_stop_hook_holds_a_waiting_stop
+    test_waiting_stop_counts_as_the_gate
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
