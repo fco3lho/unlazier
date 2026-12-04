@@ -18,7 +18,8 @@ Before implementing:
 
 When questioning the user, follow a structured approach:
 - Walk down each branch of the decision tree, resolving dependencies one by one.
-- Ask one question at a time. Wait for the answer before moving to the next.
+- Ask one question at a time while the questions depend on each other. Wait for the answer before moving to the next.
+- Independent decisions may be asked together, each with its recommended answer, when the user or the project asks for that.
 - For each question, provide your recommended answer alongside it.
 - If a question can be answered by exploring the codebase, explore instead of asking.
 

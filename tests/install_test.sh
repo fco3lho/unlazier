@@ -167,6 +167,8 @@ test_install_adds_all_layers() {
         '.hooks.SubagentStop | any(.hooks | any(.command | contains("inject.sh\" claude agent-stop")))'
     check "Claude subagent gate hook" json_has "$home/.claude/settings.json" \
         '.hooks.PreToolUse | any(.matcher == "Agent" and (.hooks | any(.command | contains("inject.sh\" claude dispatch"))))'
+    check "Claude project gate hook before every tool" json_has "$home/.claude/settings.json" \
+        '.hooks.PreToolUse | any((has("matcher") | not) and (.hooks | any(.command | contains("inject.sh\" claude gate"))))'
     check "Claude status line installed" json_has "$home/.claude/settings.json" \
         '.statusLine.command | contains("claude-statusline.sh")'
     check "Claude status line refreshes every minute" json_has "$home/.claude/settings.json" \
@@ -915,7 +917,8 @@ test_dispatch_gate_counts_running_subagents() {
     write_claude_usage "$home" 50 10
     for index in 1 2 3 4; do claude_hook "$home" agent-start "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
     check "band 1 allows with four running" dispatch_allowed "$home" t0
-    for index in 1 2 3 4; do claude_hook "$home" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
+    claude_hook "$home" agent-start '{"session_id":"s1","agent_id":"a5"}'
+    for index in 1 2 3 4 5; do claude_hook "$home" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
 
     write_claude_usage "$home" 80 10
     check "band 2 allows the first subagent" dispatch_allowed "$home" t1
@@ -1041,6 +1044,356 @@ test_stop_hook() {
         test -z "$(claude_hook "$home" stop "$(stop_input false 'The 5-hour window is at 40%.')")"
 }
 
+waiting_stop() { claude_hook "$1" stop "$(stop_input "${2:-false}" 'Waiting for the subagent.')"; }
+
+block_reason() { waiting_stop "$1" | jq -r '.reason'; }
+
+start_agent() { claude_hook "$1" agent-start "{\"session_id\":\"s1\",\"agent_id\":\"$2\"}"; }
+
+test_stop_hook_holds_a_waiting_stop() {
+    local home reason
+    echo "the stop hook holds a turn once while subagents run"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+
+    write_claude_usage "$home" 40 10
+    check "no running subagent lets the turn end" test -z "$(waiting_stop "$home")"
+    start_agent "$home" a1
+    check "a stop already continued by the hook ends with a subagent running" test -z "$(waiting_stop "$home" true)"
+    reason="$(block_reason "$home")"
+    check "band 1 holds the stop and counts the subagents" grep -qF '1 subagent(s) still running' <<< "$reason"
+    check "band 1 asks to start or continue work" grep -qF 'start or continue' <<< "$reason"
+    check "the same subagent holds the turn only once" test -z "$(waiting_stop "$home")"
+    start_agent "$home" a2
+    check "a new subagent holds the turn again" is_blocked < <(waiting_stop "$home")
+
+    write_claude_usage "$home" 80 10
+    start_agent "$home" a3
+    reason="$(block_reason "$home")"
+    check "band 2 at the limit asks for work without a new subagent" grep -qF 'without starting a subagent' <<< "$reason"
+
+    write_claude_usage "$home" 90 10
+    start_agent "$home" a4
+    reason="$(block_reason "$home")"
+    check "band 3 asks for work without a new subagent" grep -qF 'without starting a subagent' <<< "$reason"
+
+    rm -f "$home/.claude/unlazier/state/session-s1.json"
+    write_claude_usage "$home" 40 10
+    start_agent "$home" a5
+    chmod a-w "$home/.claude/unlazier/state"
+    check "a state folder that cannot be written lets the turn end" test -z "$(waiting_stop "$home" 2>/dev/null)"
+    chmod u+w "$home/.claude/unlazier/state"
+}
+
+stop_agent() { claude_hook "$1" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"$2\"}"; }
+
+test_waiting_stop_counts_as_the_gate() {
+    local home state reason
+    echo "the waiting stop counts subagents as the gate does and forgets the ended ones"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+    state="$home/.claude/unlazier/state/session-s1.json"
+
+    write_claude_usage "$home" 80 10
+    start_agent "$home" a1
+    check "band 2 with one running asks to start or continue work" grep -qF 'start or continue work' < <(block_reason "$home")
+    start_agent "$home" a2
+    check "band 2 with two running asks for work without a new subagent" \
+        grep -qF 'without starting a subagent' < <(block_reason "$home")
+    rm -f "$state"
+    start_agent "$home" a1
+    claude_hook "$home" dispatch "$(dispatch_input t1)"
+    check "band 2 with one running and one launch allowed asks for work without a new subagent" \
+        grep -qF 'without starting a subagent' < <(block_reason "$home")
+
+    rm -f "$state"
+    write_claude_usage "$home" 40 10
+    start_agent "$home" a1
+    stop_agent "$home" a1
+    check "a subagent that ended does not hold the turn" test -z "$(waiting_stop "$home")"
+    start_agent "$home" a1
+    waiting_stop "$home" >/dev/null
+    stop_agent "$home" a1
+    start_agent "$home" a1
+    check "a subagent id that starts again holds the turn again" is_blocked < <(waiting_stop "$home")
+
+    write_claude_usage "$home" 96 10
+    start_agent "$home" a2
+    reason="$(block_reason "$home")"
+    check "band 4 with a subagent running asks for the waiter" grep -qF "inject.sh\" claude wait s1" <<< "$reason"
+    check "band 4 with a subagent running does not ask for independent work" \
+        test "$(grep -cF 'still running' <<< "$reason")" = 0
+
+    write_claude_usage "$home" 80 10
+    reason="$(claude_hook "$home" stop "$(stop_input false 'I stopped because of the usage limit.')" | jq -r '.reason')"
+    check "band 2 answers a stop that cites usage with a subagent running" \
+        grep -qF 'Usage is not a reason to end the turn in band 2' <<< "$reason"
+    check "a stop that cites usage is not answered as a waiting stop" \
+        test "$(grep -cF 'still running' <<< "$reason")" = 0
+
+    # Root reads any file, so the scenario cannot be built.
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$state"
+        check "an unreadable session file lets the turn end without output or errors" \
+            test -z "$(waiting_stop "$home" 2>&1)"
+        check "an unreadable session file allows a launch in band 2" dispatch_allowed "$home" t2
+    fi
+}
+
+# Rewrites the session state of s1 with a jq program.
+edit_state() {
+    local file="$1/.claude/unlazier/state/session-s1.json"
+    jq "$2" "$file" > "$file.edited" && mv "$file.edited" "$file"
+}
+
+test_tool_hook_refreshes_the_usage_line() {
+    local home band_1_line
+    echo "the tool hook repeats the usage line to the main agent after ten minutes"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "the prompt records when the main agent heard the usage line" json_has <(session_state "$home") \
+        'now - .usage_told | . >= 0 and . < 60'
+    edit_state "$home" '.usage_told = now - 590'
+    check "a usage line heard less than ten minutes ago is not repeated" \
+        test -z "$(claude_hook "$home" tool '{"session_id":"s1"}')"
+    edit_state "$home" '.usage_told = now - 600'
+    check "a usage line heard ten minutes ago is repeated in the same band" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    check "the repeated line restarts the ten minutes" test -z "$(claude_hook "$home" tool '{"session_id":"s1"}')"
+    edit_state "$home" 'del(.usage_told)'
+    check "no record of the usage line counts as due" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    edit_state "$home" '.usage_told = "oops"'
+    check "a record that is not a number counts as missing" \
+        test "$(tool_context "$home" '{"session_id":"s1"}')" = "$band_1_line"
+    edit_state "$home" '.usage_told = now - 600'
+    check "a subagent below band 4 does not hear the refresh" \
+        test -z "$(claude_hook "$home" tool '{"session_id":"s1","agent_id":"a1","agent_type":"Explore"}')"
+    write_claude_usage "$home" 72 10
+    edit_state "$home" '.usage_told = now - 300'
+    check "a band change says the usage line once" \
+        test "$(tool_context "$home" '{"session_id":"s1"}' | grep -c '^Usage:')" = 1
+    check "a band change restarts the ten minutes" json_has <(session_state "$home") '(now - .usage_told) < 60'
+}
+
+first_line() { "$@" | head -n 1; }
+
+test_prompt_gives_the_full_reminder_once() {
+    local home reminder pointer band_1_line output
+    echo "Claude Code gets the full reminder once per session and a pointer after that"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    reminder="Unlazier rules are active for this session."
+    pointer="Unlazier rules are active (summary given at the start of this session; rule files: $home/.claude/rules/unlazier-*.md). Re-read the relevant rule before acting on it."
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    write_claude_usage "$home" 50 10
+    check "the first prompt of a session gives the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}')" = "$reminder"
+    check "the session records the full reminder" json_has <(session_state "$home") '.reminded == true'
+    check "a later prompt gives the pointer and the usage line" \
+        test "$(claude_hook "$home" prompt '{"session_id":"s1"}')" = "$pointer"$'\n'"$band_1_line"
+    check "another session gets the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s2"}')" = "$reminder"
+    check "a prompt without a session id gets the full reminder" \
+        test "$(first_line claude_inject "$home" prompt </dev/null)" = "$reminder"
+    check "compaction still gives the full reminder" \
+        test "$(first_line claude_hook "$home" compact '{"session_id":"s1"}')" = "$reminder"
+
+    write_claude_usage "$home" 96 10
+    output="$(claude_hook "$home" prompt '{"session_id":"s1"}')"
+    check "a later prompt in band 4 starts with the pointer" test "$(head -n 1 <<< "$output")" = "$pointer"
+    check "a later prompt in band 4 ends with the waiter command" \
+        grep -qF "inject.sh\" claude wait s1" < <(tail -n 1 <<< "$output")
+
+    write_claude_usage "$home" 50 10
+    chmod a-w "$home/.claude/unlazier/state"
+    check "a session that cannot be recorded gets the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}' 2>/dev/null)" = "$reminder"
+    check "a new session that cannot be recorded gets it on every prompt" test "$(for _ in 1 2; do
+        first_line claude_hook "$home" prompt '{"session_id":"s3"}' 2>/dev/null; done | grep -cxF "$reminder")" = 2
+    chmod u+w "$home/.claude/unlazier/state"
+    # Root reads any file, so the scenario cannot be built.
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$home/.claude/unlazier/state/session-s1.json"
+        check "a session state that cannot be read gives the full reminder" \
+            test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}' 2>/dev/null)" = "$reminder"
+    fi
+}
+
+# The tool hook input of an Agent call of the main agent, or of the given subagent, with the given
+# result status.
+launch_input() {
+    jq -cn --arg status "$1" --arg agent "${2:-}" '{session_id: "s1", tool_name: "Agent",
+        tool_response: {status: $status}} + (if $agent == "" then {} else {agent_id: $agent} end)'
+}
+
+# How many times the tool hook gives the capacity question after an Agent call.
+capacity_questions() {
+    tool_context "$1" "$(launch_input "$2" "${3:-}")" \
+        | grep -cxF "1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?"
+}
+
+test_tool_hook_asks_for_work_beside_a_lone_launch() {
+    local home
+    echo "a lone background launch in band 1 asks for work beside it"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "band 1 allows a launch silently" dispatch_allowed "$home" t1
+    check "band 1 counts the allowed launch" json_has <(session_state "$home") '(.reservations | length) == 1'
+    check "a lone background launch asks for work beside it" test "$(capacity_questions "$home" async_launched)" = 1
+    start_agent "$home" a1
+    check "the started subagent still counts as one" test "$(capacity_questions "$home" async_launched)" = 1
+    check "a launch that did not go to the background does not ask" test "$(capacity_questions "$home" completed)" = 0
+    check "a launch by a subagent does not ask" test "$(capacity_questions "$home" async_launched a1)" = 0
+    claude_hook "$home" dispatch "$(dispatch_input t2)"
+    check "two launches sent in one message do not ask" test "$(capacity_questions "$home" async_launched)" = 0
+
+    rm -f "$home/.claude/unlazier/state/session-s1.json"
+    check "a launch that was never counted does not ask" test "$(capacity_questions "$home" async_launched)" = 0
+    write_claude_usage "$home" 80 10
+    claude_hook "$home" dispatch "$(dispatch_input t3)"
+    check "a lone launch in band 2 does not ask" test "$(capacity_questions "$home" async_launched)" = 0
+}
+
+# The tool hook input of a call of the given tool with the given JSON input, by the main agent or by
+# the given subagent.
+call_input() {
+    jq -cn --arg tool "$1" --argjson input "$2" --arg agent "${3:-}" '{session_id: "s1", tool_name: $tool,
+        tool_input: $input} + (if $agent == "" then {} else {agent_id: $agent} end)'
+}
+
+bash_input() { call_input Bash "$(jq -cn --arg command "$1" '{command: $command}')" "${2:-}"; }
+
+commit_rule_given() { tool_context "$1" "$(bash_input "$2" "$3")" | grep -q '^## .*Commit Messages$'; }
+no_commit_rule() { ! commit_rule_given "$@"; }
+
+test_rule_sections_at_their_step() {
+    local home header band_1_line output reason status
+    echo "the hook gives a rule section at the step it governs, once per turn"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    STOP_TRANSCRIPT="$home/.claude/projects/-project/s1.jsonl"
+    header="Unlazier rule for this step:"
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    check "the parallelism rule has the delegation bullet" \
+        grep -q '^- \*\*Delegate by Criteria\*\*' "$REPO_DIR/rules/parallelism.md"
+    check "the parallelism rule has the bullet against stopping over usage" \
+        grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' "$REPO_DIR/rules/parallelism.md"
+    check "AGENTS.md has the Commit Messages section" grep -qE '^## ([0-9]+\. )?Commit Messages$' "$REPO_DIR/AGENTS.md"
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    output="$(tool_context "$home" "$(call_input Agent '{}')")"
+    check "the first Agent call of a turn gives the delegation rule under the header" \
+        test "$(head -n 1 <<< "$output")" = "$header"
+    check "the delegation rule starts with its bullet" grep -q '^- \*\*Delegate by Criteria\*\*' < <(sed -n 2p <<< "$output")
+    check "the delegation rule keeps its nested bullets" grep -qF -- '    - Do it yourself:' <<< "$output"
+    check "the delegation rule stops before the next bullet" test "$(grep -cF 'Read the Band' <<< "$output")" = 0
+    check "the usage line follows the delegation rule" test "$(tail -n 1 <<< "$output")" = "$band_1_line"
+    check "the second Agent call of the turn is silent" test -z "$(claude_hook "$home" tool "$(call_input Agent '{}')")"
+    check "a subagent's Agent call does not give it" test -z "$(claude_hook "$home" tool "$(call_input Agent '{}' a1)")"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    write_claude_usage "$home" 72 10
+    output="$(tool_context "$home" "$(call_input Agent '{}')")"
+    check "a new turn gives the delegation rule again" grep -q '^- \*\*Delegate by Criteria\*\*' <<< "$output"
+    check "a band change with the rule gives the usage line once" test "$(grep -c '^Usage:' <<< "$output")" = 1
+
+    output="$(tool_context "$home" "$(bash_input 'git commit -m "feat: x"')")"
+    check "a git commit gives the commit rule under the header" test "$(head -n 1 <<< "$output")" = "$header"
+    check "the commit rule starts with its heading" grep -q '^## .*Commit Messages$' < <(sed -n 2p <<< "$output")
+    check "the commit rule stops before the next section" \
+        test "$(grep -c -e '^---' -e 'Communication Brevity' -e '^Usage:' <<< "$output")" = 0
+    check "a second commit in the turn is silent" test -z "$(claude_hook "$home" tool "$(bash_input 'git commit --amend')")"
+    check "a subagent's commit gives the commit rule" commit_rule_given "$home" 'git commit -m x' a1
+    check "a subagent gets the commit rule once per run" no_commit_rule "$home" 'git commit -m x' a1
+    stop_agent "$home" a1
+    start_agent "$home" a1
+    check "a subagent that starts again gets it again" commit_rule_given "$home" 'git commit -m x' a1
+    check "git -C dir commit counts" commit_rule_given "$home" 'git -C /tmp/x commit -m x' r1
+    check "git -c key=value commit counts" commit_rule_given "$home" 'git -c user.name=x commit -m x' r2
+    check "a commit after && counts" commit_rule_given "$home" 'cd x && git commit -m x' r3
+    check "a commit after ; counts" commit_rule_given "$home" 'make; git commit -m x' r4
+    check "a commit after | counts" commit_rule_given "$home" 'printf x | git commit -F -' r5
+    check "a commit on a new line counts" commit_rule_given "$home" $'make\ngit commit -m x' r6
+    check "git commit-tree does not count" no_commit_rule "$home" 'git commit-tree abc' r7
+    check "gitcommit does not count" no_commit_rule "$home" 'gitcommit -m x' r8
+    check "git log does not count" no_commit_rule "$home" 'git log --oneline' r9
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    start_agent "$home" w1
+    reason="$(block_reason "$home")"
+    check "the first waiting stop of a turn keeps its reason on the first line" grep -qF 'still running' < <(head -n 1 <<< "$reason")
+    check "the first waiting stop of a turn adds the rule against stopping on a new line" \
+        grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' < <(sed -n 2p <<< "$reason")
+    start_agent "$home" w2
+    check "a second waiting stop in the turn does not repeat it" \
+        test "$(block_reason "$home" | grep -cF 'Usage Is Not a Reason to Stop')" = 0
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    start_agent "$home" w3
+    check "a new turn adds it again" grep -q '^- \*\*Usage Is Not a Reason to Stop\*\*' < <(block_reason "$home")
+
+    rm -f "$home/.claude/rules/unlazier-parallelism.md" "$home/.claude/unlazier/AGENTS.md"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    output="$(claude_hook "$home" tool "$(call_input Agent '{}')" 2>&1)"
+    status=$?
+    check "a missing rule file gives the usage line alone, without errors" \
+        test "$status $(jq -r '.hookSpecificOutput.additionalContext' <<< "$output" 2>&1)" = "0 $band_1_line"
+    check "a missing AGENTS.md gives nothing after a commit" \
+        test -z "$(claude_hook "$home" tool "$(bash_input 'git commit -m x')" 2>&1)"
+    start_agent "$home" w4
+    check "a missing rule file leaves the waiting stop reason alone" test "$(block_reason "$home" | wc -l | tr -d ' ')" = 1
+    printf '%s\n' '- **Other** text' > "$home/.claude/rules/unlazier-parallelism.md"
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "a rule file without the anchor gives no rule" \
+        test "$(tool_context "$home" "$(call_input Agent '{}')" | grep -cF "$header")" = 0
+}
+
+# The tool hook input of a Skill call with the given JSON skill value.
+skill_input() { call_input Skill "$(jq -cn --argjson skill "$1" '{skill: $skill}')" "${2:-}"; }
+
+test_tool_hook_records_skills() {
+    local home skill
+    echo "the tool hook records the skills that agents invoke"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "a skill call is silent" test -z "$(claude_hook "$home" tool "$(skill_input '"superpowers:brainstorming"')")"
+    check "the main agent's skill is recorded" json_has <(session_state "$home") '.skills["superpowers:brainstorming"] == true'
+    claude_hook "$home" tool "$(skill_input '"review"' a1)" >/dev/null
+    check "a subagent's skill is recorded" json_has <(session_state "$home") '.skills.review == true'
+    for skill in '""' 42 '["review"]' "\"$(repeat_text a 129)\""; do
+        claude_hook "$home" tool "$(skill_input "$skill")" >/dev/null
+    done
+    claude_hook "$home" tool "$(call_input Read '{"skill":"read"}')" >/dev/null
+    check "empty, non-string, too long, and non-Skill names are not recorded" json_has <(session_state "$home") \
+        '.skills | keys == ["review", "superpowers:brainstorming"]'
+    claude_hook "$home" tool "$(skill_input "\"$(repeat_text b 128)\"")" >/dev/null
+    check "a name of 128 characters is recorded" json_has <(session_state "$home") '.skills | length == 3'
+
+    edit_state "$home" '.skills = ["x"] | .sections = {main: "x", a1: ["commit"]}'
+    claude_hook "$home" tool "$(skill_input '"again"')" >/dev/null
+    check "damaged skills start over empty" json_has <(session_state "$home") '.skills == {again: true}'
+    check "a damaged list of sections counts as empty" json_has <(session_state "$home") \
+        '.sections == {main: [], a1: ["commit"]}'
+    edit_state "$home" '.sections = "x"'
+    claude_hook "$home" tool "$(skill_input '"later"')" >/dev/null
+    check "damaged sections start over empty" json_has <(session_state "$home") '.sections == {}'
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1142,6 +1495,198 @@ test_upgrade_removes_obsolete_payload() {
     check "no restart notice without waiters" test -z "$(printf '%s' "$output" | grep 'restart sessions opened before')"
 }
 
+GATE_PREFIX="Project gate (.unlazier/gates.json): "
+
+# Runs the gate event from a project folder, as Claude Code does, with the given hook input.
+gate_hook() {
+    local home="$1" folder="$2" input="$3"
+    (cd "$folder" && printf '%s' "$input" | bash "$home/.claude/unlazier/inject.sh" claude gate)
+}
+
+gate_denies() { gate_hook "$@" | is_denied; }
+gate_denial() { gate_hook "$@" | jq -r '.hookSpecificOutput.permissionDecisionReason'; }
+gate_errors() { { gate_hook "$@" >/dev/null; } 2>&1; }
+
+# An allowed call prints nothing and succeeds: any other status could block it in Claude Code.
+gate_allows() {
+    local output
+    output="$(gate_hook "$@" 2>/dev/null)" && test -z "$output"
+}
+
+bash_call() {
+    jq -cn --arg command "$1" --arg session "${2:-s1}" '{session_id: $session, tool_name: "Bash", tool_input: {command: $command}}'
+}
+
+file_call() { jq -cn --arg tool "$1" --arg path "$2" '{session_id: "s1", tool_name: $tool, tool_input: {file_path: $path}}'; }
+
+# Writes standard input as the project's gates file.
+write_gates() {
+    mkdir -p "$1/.unlazier"
+    cat > "$1/.unlazier/gates.json"
+}
+
+# Runs a command with a jq that logs each call to jq.log in the given folder and fails.
+with_failing_jq() {
+    local tools="$1"
+    shift
+    printf '#!/bin/bash\necho called >> "%s/jq.log"\nexit 1\n' "$tools" > "$tools/jq"
+    chmod +x "$tools/jq"
+    PATH="$tools:$PATH" "$@"
+}
+
+test_project_gates_match_calls() {
+    local home project tools input
+    echo "project gates deny the tool calls they match"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    git -C "$project" init -q
+    mkdir -p "$project/src"
+    tools="$(new_home)"
+    input="$(bash_call 'cat src/a.ts')"
+
+    check "no gates file allows the call" with_failing_jq "$tools" gate_allows "$home" "$project" "$input"
+    check "no gates file starts no jq" file_absent "$tools/jq.log"
+    jq -n '{gates: [
+        {tool: "Bash", command_matches: "^(cat|sed|head|tail) ", paths: ["src/**"],
+         deny: "Read files under src/ with the Read tool."},
+        {tool: "Bash", command_matches: "gh pr create", deny: "Open pull requests from the web page."},
+        {tool: "Edit", paths: ["docs/*.md"], deny: "The docs are generated."},
+        {tool: "NotebookEdit", paths: ["src/**"], deny: "Notebooks are read-only."},
+        {tool: "WebFetch", command_matches: ".", deny: "Never matches a call without a command."}]}' \
+        | write_gates "$project"
+    check "a failing jq allows the call" with_failing_jq "$tools" gate_allows "$home" "$project" "$input"
+    check "a gates file starts jq" test -s "$tools/jq.log"
+
+    check "a tool without gates is allowed" gate_allows "$home" "$project" "$(file_call Read "$project/src/a.ts")"
+    check "a matching command is denied" gate_denies "$home" "$project" "$(bash_call 'gh pr create --fill')"
+    check "the denial names the gates file and its message" \
+        test "$(gate_denial "$home" "$project" "$(bash_call 'gh pr create --fill')")" = "${GATE_PREFIX}Open pull requests from the web page."
+    check "a command that does not match is allowed" gate_allows "$home" "$project" "$(bash_call 'gh pr list')"
+    check "a command pattern never matches a call without a command" gate_allows "$home" "$project" \
+        '{"session_id":"s1","tool_name":"WebFetch","tool_input":{"url":"https://example.com"}}'
+    check "a file inside the glob is denied" gate_denies "$home" "$project" "$(file_call Edit "$project/docs/guide.md")"
+    check "a file outside the glob is allowed" gate_allows "$home" "$project" "$(file_call Edit "$project/guide.md")"
+    check "* does not cross a slash" gate_allows "$home" "$project" "$(file_call Edit "$project/docs/api/guide.md")"
+    check "a notebook path is a candidate" gate_denies "$home" "$project" "$(jq -cn --arg path "$project/src/n.ipynb" \
+        '{session_id: "s1", tool_name: "NotebookEdit", tool_input: {notebook_path: $path}}')"
+    check "a path gate never matches a call without a path" gate_allows "$home" "$project" \
+        '{"session_id":"s1","tool_name":"Edit","tool_input":{}}'
+    check "a relative path in a command is denied" gate_denies "$home" "$project" "$input"
+    check "a ./ path in a command is denied" gate_denies "$home" "$project" "$(bash_call 'head -n 5 ./src/a.ts')"
+    check "an absolute path under the root is denied" gate_denies "$home" "$project" "$(bash_call "tail $project/src/a.ts")"
+    check "a double-quoted path is denied" gate_denies "$home" "$project" "$(bash_call 'cat "src/a.ts"')"
+    check "a single-quoted path is denied" gate_denies "$home" "$project" "$(bash_call "sed -n 1p 'src/a.ts'")"
+    check "** crosses slashes" gate_denies "$home" "$project" "$(bash_call 'cat src/deep/er/a.ts')"
+    check "the pattern without the path is allowed" gate_allows "$home" "$project" "$(bash_call 'cat README.md')"
+    check "the path without the pattern is allowed" gate_allows "$home" "$project" "$(bash_call 'grep -n x src/a.ts')"
+    check "the first denying gate wins" test "$(gate_denial "$home" "$project" "$(bash_call 'cat src/a.ts; gh pr create')")" \
+        = "${GATE_PREFIX}Read files under src/ with the Read tool."
+    check "a subagent call is gated" gate_denies "$home" "$project" \
+        '{"session_id":"s1","agent_id":"a1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"cat src/a.ts"}}'
+    check "the root is the repository top level from a subfolder" \
+        gate_denies "$home" "$project/src" "$(file_call Edit "$project/docs/guide.md")"
+    check "the gate event is only for Claude" \
+        test "$(bash "$home/.claude/unlazier/inject.sh" codex gate </dev/null >/dev/null 2>&1; echo $?)" = "2"
+}
+
+test_project_gates_require_skills() {
+    local home project state
+    echo "a project gate with a skill is satisfied once the skill ran in the session"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    state="$home/.claude/unlazier/state"
+    mkdir -p "$state"
+    jq -n '{gates: [
+        {tool: "Bash", command_matches: "gh pr create", requires_skill: "review", deny: "Run the review skill first."},
+        {tool: "Bash", command_matches: "git push", requires_skill: "requesting-code-review",
+         deny: "Request a code review first."}]}' | write_gates "$project"
+
+    check "the gate denies before the skill ran" gate_denies "$home" "$project" "$(bash_call 'gh pr create')"
+    printf '{"skills": {"prereview": true, "review-later": true}}' > "$state/session-s1.json"
+    check "another skill that contains the name does not count" gate_denies "$home" "$project" "$(bash_call 'gh pr create')"
+    printf '{"skills": {"review": true}}' > "$state/session-s1.json"
+    check "the gate allows once the skill ran" gate_allows "$home" "$project" "$(bash_call 'gh pr create')"
+    check "another session still needs the skill" gate_denies "$home" "$project" "$(bash_call 'gh pr create' s2)"
+    check "a satisfied gate lets a later gate deny" \
+        test "$(gate_denial "$home" "$project" "$(bash_call 'gh pr create && git push')")" = "${GATE_PREFIX}Request a code review first."
+    printf '{"skills": {"superpowers:requesting-code-review": true}}' > "$state/session-s1.json"
+    check "a plugin skill satisfies its plain name" gate_allows "$home" "$project" "$(bash_call 'git push')"
+    printf '{"skills": ["requesting-code-review"]}' > "$state/session-s1.json"
+    check "skills of the wrong shape count as none" gate_denies "$home" "$project" "$(bash_call 'git push')"
+    rm -f "$state/session-s1.json"
+    claude_hook "$home" tool '{"session_id":"s1","tool_name":"Skill","tool_input":{"skill":"superpowers:requesting-code-review"}}' >/dev/null
+    check "a skill the tool event recorded satisfies the gate" gate_allows "$home" "$project" "$(bash_call 'git push')"
+}
+
+test_project_gates_untrusted_files() {
+    local home project input emoji
+    echo "project gates keep control characters out and never block by accident"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    input="$(bash_call 'rm -rf build')"
+    emoji="$(printf '\360\237\230\200')"
+
+    jq -n --arg deny "$(printf 'Stop\007 here\342\200\256\n now')$(repeat_text "$emoji" 400)" \
+        '{gates: [{tool: "Bash", deny: $deny}]}' | write_gates "$project"
+    check "the message loses control characters and stops at 300 characters" \
+        test "$(gate_denial "$home" "$project" "$input")" = "${GATE_PREFIX}Stop here now$(repeat_text "$emoji" 287)..."
+
+    printf '{"gates": [' | write_gates "$project"
+    check "invalid JSON allows the call" gate_allows "$home" "$project" "$input"
+    check "invalid JSON is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is not valid JSON"
+    printf '[{"tool": "Bash", "deny": "Not in an object."}]' | write_gates "$project"
+    check "a file that is not an object allows the call" gate_allows "$home" "$project" "$input"
+    check "a file that is not an object is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is not a JSON object with a gates array"
+    { printf '{"gates": [{"tool": "Bash", "deny": "Too large."}], "padding": "'; printf '%070000d' 0; printf '"}'; } \
+        | write_gates "$project"
+    check "an oversized file allows the call" gate_allows "$home" "$project" "$input"
+    check "an oversized file is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is larger than 65536 bytes"
+    printf '{"gates": [{"tool": "Bash", "deny": "Unreadable."}]}' | write_gates "$project"
+    chmod 000 "$project/.unlazier/gates.json"
+    check "an unreadable file allows the call" gate_allows "$home" "$project" "$input"
+    check "an unreadable file is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it cannot be read"
+    chmod 644 "$project/.unlazier/gates.json"
+
+    jq -n '{gates: [{tool: "Bash"}, {tool: "Bash", deny: ""}, 7, {tool: "Bash", paths: "src/**", deny: "Paths must be a list."},
+        {tool: "Bash", command_matches: "(", deny: "Invalid pattern."}, {tool: "Bash", command_matches: "^rm ", deny: "Do not delete."}]}' \
+        | write_gates "$project"
+    check "malformed gates and an invalid pattern deny nothing" gate_allows "$home" "$project" "$(bash_call 'ls')"
+    check "a valid gate after them still denies" test "$(gate_denial "$home" "$project" "$input")" = "${GATE_PREFIX}Do not delete."
+    check "malformed gates are skipped silently" test -z "$(gate_errors "$home" "$project" "$input")"
+    jq -n '{gates: ([range(50)] | map({tool: "Read", deny: "Not this one."})) + [{tool: "Bash", deny: "Gate 51."}]}' \
+        | write_gates "$project"
+    check "only the first 50 gates are evaluated" gate_allows "$home" "$project" "$input"
+}
+
+test_project_gate_hook_installed() {
+    local home settings
+    echo "the installer registers the project gate hook once and removes it"
+    home="$(new_home)"
+    settings="$home/.claude/settings.json"
+    mkdir -p "$home/.claude"
+    jq -n '{hooks: {PreToolUse: [{hooks: [{type: "command", command: "my-guard"}]}]}}' > "$settings"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    check "one gate hook for every tool" json_has "$settings" '[.hooks.PreToolUse[] | select(has("matcher") | not)
+        | .hooks[] | select(.command | contains("inject.sh\" claude gate"))] | length == 1'
+    check "the user's hook for every tool is kept" json_has "$settings" \
+        '[.hooks.PreToolUse[].hooks[].command] | index("my-guard") != null'
+    check "the subagent gate stays next to it" json_has "$settings" '[.hooks.PreToolUse[] | select(.matcher == "Agent")
+        | .hooks[] | select(.command | contains("inject.sh\" claude dispatch"))] | length == 1'
+    check "the question alert stays next to it" has_alert_hook "$settings" PreToolUse AskUserQuestion
+    run_uninstaller "$home" --harness claude >/dev/null 2>&1
+    check "uninstall leaves only the user's hook" json_has "$settings" \
+        '. == {hooks: {PreToolUse: [{hooks: [{type: "command", command: "my-guard"}]}]}}'
+}
+
 test_statusline_saves_usage() {
     local home now output
     echo "Claude status line shows and saves usage"
@@ -1200,6 +1745,88 @@ test_statusline_upgrade() {
         ".statusLine.command == \"bash \\\"$home/.claude/unlazier/claude-statusline.sh\\\"\""
 }
 
+# Writes the usage file as an earlier status line run left it, with the given reset times.
+write_saved_usage() {
+    local home="$1" five_hour_resets_at="$2" weekly_resets_at="$3"
+    mkdir -p "$home/.claude/state"
+    jq -n --argjson five_hour_resets_at "$five_hour_resets_at" --argjson weekly_resets_at "$weekly_resets_at" '
+        {captured_at: ((now | floor) - 60),
+         five_hour: {used_percentage: 87, resets_at: $five_hour_resets_at},
+         seven_day: {used_percentage: 40, resets_at: $weekly_resets_at}}' > "$home/.claude/state/rate_limits.json"
+}
+
+# Runs the installed status line with the given rate_limits, as Claude Code sends them.
+run_statusline() {
+    local home="$1" rate_limits="$2"
+    jq -cn --argjson rate_limits "$rate_limits" '{rate_limits: $rate_limits}' \
+        | bash "$home/.claude/unlazier/claude-statusline.sh" >/dev/null
+}
+
+test_statusline_keeps_window_after_reset() {
+    local home now state_file weekly_only
+    echo "the status line keeps a window that has just reset until its next reading"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    now="$(date +%s)"
+    state_file="$home/.claude/state/rate_limits.json"
+    # Right after a window resets, Claude Code sends a payload without it.
+    weekly_only="$(jq -cn --argjson now "$now" '{seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+
+    write_saved_usage "$home" "$((now - 60))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window missing right after its saved reset is kept" json_has "$state_file" \
+        ".five_hour == {used_percentage: 87, resets_at: $((now - 60))}"
+    check "the other window and the capture time are the new ones" json_has "$state_file" \
+        ".seven_day.used_percentage == 41 and .captured_at >= $now"
+    check "the hook reads the kept window as 0%" \
+        test -n "$(bash "$home/.claude/unlazier/inject.sh" claude prompt | grep -F 'Usage: 5h 0% | weekly 41% ')"
+    run_statusline "$home" "$weekly_only"
+    check "the window is kept again while it stays missing" json_has "$state_file" \
+        ".five_hour == {used_percentage: 87, resets_at: $((now - 60))}"
+
+    write_saved_usage "$home" "$((now + 3600))" "$((now - 60))"
+    run_statusline "$home" "$(jq -cn --argjson now "$now" '{five_hour: {used_percentage: 13, resets_at: ($now + 3600)}}')"
+    check "the weekly window is kept the same way" json_has "$state_file" \
+        ".seven_day == {used_percentage: 40, resets_at: $((now - 60))} and .five_hour.used_percentage == 13"
+
+    write_saved_usage "$home" "$((now + 600))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window missing before its saved reset is saved as missing" json_has "$state_file" \
+        '(has("five_hour") | not) and .seven_day.used_percentage == 41'
+
+    write_saved_usage "$home" "$((now - 1000))" "$((now + 86400))"
+    run_statusline "$home" "$weekly_only"
+    check "a window whose reset passed more than 900 seconds ago is saved as missing" json_has "$state_file" \
+        '(has("five_hour") | not) and .seven_day.used_percentage == 41'
+
+    write_saved_usage "$home" "$((now - 60))" "$((now + 86400))"
+    run_statusline "$home" "$(jq -cn --argjson now "$now" '{five_hour: {used_percentage: 3, resets_at: ($now + 18000)},
+        seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+    check "a window in the payload replaces the saved one" json_has "$state_file" \
+        ".five_hour == {used_percentage: 3, resets_at: $((now + 18000))}"
+}
+
+test_statusline_saves_payload_without_saved_window() {
+    local home now state_file weekly_only
+    echo "the status line saves the payload as is when the saved file has no window to keep"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    now="$(date +%s)"
+    state_file="$home/.claude/state/rate_limits.json"
+    weekly_only="$(jq -cn --argjson now "$now" '{seven_day: {used_percentage: 41, resets_at: ($now + 86400)}}')"
+
+    run_statusline "$home" "$weekly_only"
+    check "no saved file" json_has "$state_file" "del(.captured_at) == $weekly_only"
+
+    printf 'garbage' > "$state_file"
+    run_statusline "$home" "$weekly_only"
+    check "a saved file that is not JSON" json_has "$state_file" "del(.captured_at) == $weekly_only"
+
+    jq -n --argjson now "$now" '[{five_hour: {used_percentage: 87, resets_at: ($now - 60)}}]' > "$state_file"
+    run_statusline "$home" "$weekly_only"
+    check "a saved file that is not one JSON object" json_has "$state_file" "del(.captured_at) == $weekly_only"
+}
+
 main() {
     command -v jq >/dev/null 2>&1 || { echo "jq is required to run these tests" >&2; exit 1; }
     # Hook events read their input from standard input; a terminal or an open pipe would make
@@ -1231,12 +1858,25 @@ main() {
     test_dispatch_gate_counts_running_subagents
     test_tool_hook_announces_band_changes
     test_stop_hook
+    test_stop_hook_holds_a_waiting_stop
+    test_waiting_stop_counts_as_the_gate
+    test_tool_hook_refreshes_the_usage_line
+    test_prompt_gives_the_full_reminder_once
+    test_tool_hook_asks_for_work_beside_a_lone_launch
+    test_rule_sections_at_their_step
+    test_tool_hook_records_skills
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
+    test_project_gates_match_calls
+    test_project_gates_require_skills
+    test_project_gates_untrusted_files
+    test_project_gate_hook_installed
     test_statusline_saves_usage
     test_statusline_temporary_file_unpredictable
     test_statusline_upgrade
+    test_statusline_keeps_window_after_reset
+    test_statusline_saves_payload_without_saved_window
     test_cline_question_alert_filters_tools
     echo
     echo "$PASSED passed, $FAILED failed"

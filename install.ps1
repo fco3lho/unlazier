@@ -524,12 +524,15 @@ param(
             'claude' {
                 # The reminder reaches the model only with a prompt. The PostToolUse hook runs after
                 # every tool call, in subagents too, and speaks only when the usage band changes; the
-                # PreToolUse hook blocks a subagent the band forbids, counting the running ones through
-                # SubagentStart and SubagentStop; the Stop hook keeps band 4 from ending without the waiter.
+                # PreToolUse hook for Agent blocks a subagent the band forbids, counting the running ones
+                # through SubagentStart and SubagentStop; the PreToolUse hook for every tool, in
+                # subagents too, applies the project's .unlazier/gates.json; the Stop hook keeps band 4
+                # from ending without the waiter.
                 return Update-HookConfig ([System.IO.Path]::Combine($harnessHome, 'settings.json')) @(
                     (New-Registration 'UserPromptSubmit' '' (Get-HookCommand 'claude' 'prompt')),
                     (New-Registration 'SessionStart' 'compact' (Get-HookCommand 'claude' 'compact')),
                     (New-Registration 'PreToolUse' 'Agent' (Get-HookCommand 'claude' 'dispatch')),
+                    (New-Registration 'PreToolUse' '' (Get-HookCommand 'claude' 'gate')),
                     (New-Registration 'PostToolUse' '' (Get-HookCommand 'claude' 'tool')),
                     (New-Registration 'Stop' '' (Get-HookCommand 'claude' 'stop')),
                     (New-Registration 'SubagentStart' '' (Get-HookCommand 'claude' 'agent-start')),

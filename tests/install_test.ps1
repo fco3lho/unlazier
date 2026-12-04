@@ -288,6 +288,10 @@ function Test-InstallAddsAllLayers {
         @($claudeSettings.hooks.PreToolUse | Where-Object { $_.matcher -eq 'Agent' } | ForEach-Object { $_.hooks } |
             Where-Object { $_.command.Contains('inject.ps1" claude dispatch') }).Count -eq 1
     }
+    Assert-That 'Claude project gate hook before every tool' {
+        @($claudeSettings.hooks.PreToolUse | Where-Object { $null -eq $_.PSObject.Properties['matcher'] } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude gate') }).Count -eq 1
+    }
     Assert-That 'Claude status line installed' { $claudeSettings.statusLine.command.Contains('claude-statusline.ps1') }
     Assert-That 'Claude status line refreshes every minute' { $claudeSettings.statusLine.refreshInterval -eq 60 }
     Assert-That 'Codex hooks registered' {
@@ -1263,7 +1267,8 @@ function Test-DispatchGateCountsRunningSubagents {
     Write-ClaudeUsage $testHome 50 10
     1..4 | ForEach-Object { [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput "a$_")) }
     Assert-That 'band 1 allows with four running' { Test-DispatchAllowed $testHome 't0' }
-    1..4 | ForEach-Object { [void](Invoke-ClaudeHook $testHome 'agent-stop' (Get-AgentInput "a$_")) }
+    [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput 'a5'))
+    1..5 | ForEach-Object { [void](Invoke-ClaudeHook $testHome 'agent-stop' (Get-AgentInput "a$_")) }
 
     Write-ClaudeUsage $testHome 80 10
     Assert-That 'band 2 allows the first subagent' { Test-DispatchAllowed $testHome 't1' }
@@ -1396,6 +1401,406 @@ function Test-StopHook {
     Assert-That 'band 1 lets any stop end' {
         Test-NoOutput (Invoke-ClaudeHook $testHome 'stop' (Get-StopInput $false 'The 5-hour window is at 40%.' $transcript))
     }
+}
+
+function Get-WaitingStop {
+    param([string]$TestHome, [bool]$IsActive = $false)
+    $transcript = Join-TestPath $TestHome '.claude/projects/-project/s1.jsonl'
+    return Invoke-ClaudeHook $TestHome 'stop' (Get-StopInput $IsActive 'Waiting for the subagent.' $transcript)
+}
+
+function Test-StopHookHoldsWaitingStop {
+    Write-Host 'the stop hook holds a turn once while subagents run'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    Write-ClaudeUsage $testHome 40 10
+    Assert-That 'no running subagent lets the turn end' { Test-NoOutput (Get-WaitingStop $testHome) }
+    [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput 'a1'))
+    Assert-That 'a stop already continued by the hook ends with a subagent running' {
+        Test-NoOutput (Get-WaitingStop $testHome $true)
+    }
+    $reason = (ConvertFrom-OutputJson (Get-WaitingStop $testHome)).reason
+    Assert-That 'band 1 holds the stop and counts the subagents' { $reason.Contains('1 subagent(s) still running') }
+    Assert-That 'band 1 asks to start or continue work' { $reason.Contains('start or continue') }
+    Assert-That 'the same subagent holds the turn only once' { Test-NoOutput (Get-WaitingStop $testHome) }
+    [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput 'a2'))
+    Assert-That 'a new subagent holds the turn again' { Test-Blocked (Get-WaitingStop $testHome) }
+
+    Write-ClaudeUsage $testHome 80 10
+    [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput 'a3'))
+    $reason = (ConvertFrom-OutputJson (Get-WaitingStop $testHome)).reason
+    Assert-That 'band 2 at the limit asks for work without a new subagent' { $reason.Contains('without starting a subagent') }
+
+    Write-ClaudeUsage $testHome 90 10
+    [void](Invoke-ClaudeHook $testHome 'agent-start' (Get-AgentInput 'a4'))
+    $reason = (ConvertFrom-OutputJson (Get-WaitingStop $testHome)).reason
+    Assert-That 'band 3 asks for work without a new subagent' { $reason.Contains('without starting a subagent') }
+}
+
+function Start-TestAgent {
+    param([string]$TestHome, [string]$AgentId)
+    [void](Invoke-ClaudeHook $TestHome 'agent-start' (Get-AgentInput $AgentId))
+}
+
+function Stop-TestAgent {
+    param([string]$TestHome, [string]$AgentId)
+    [void](Invoke-ClaudeHook $TestHome 'agent-stop' (Get-AgentInput $AgentId))
+}
+
+function Get-HeldReason {
+    param([string]$TestHome)
+    return (ConvertFrom-OutputJson (Get-WaitingStop $TestHome)).reason
+}
+
+# Holds the file open as another process would: 'None' lets nobody read it, 'Read' lets nobody write it.
+function Open-HeldFile {
+    param([string]$Path, [string]$Share)
+    return [System.IO.File]::Open($Path, 'Open', 'Read', $Share)
+}
+
+function Test-WaitingStopCountsAsTheGate {
+    Write-Host 'the waiting stop counts subagents as the gate does and forgets the ended ones'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $statePath = Get-SessionStatePath $testHome
+    $transcript = Join-TestPath $testHome '.claude/projects/-project/s1.jsonl'
+
+    Write-ClaudeUsage $testHome 80 10
+    Start-TestAgent $testHome 'a1'
+    Assert-That 'band 2 with one running asks to start or continue work' { (Get-HeldReason $testHome).Contains('start or continue work') }
+    Start-TestAgent $testHome 'a2'
+    Assert-That 'band 2 with two running asks for work without a new subagent' { (Get-HeldReason $testHome).Contains('without starting a subagent') }
+    Remove-Item -LiteralPath $statePath -Force
+    Start-TestAgent $testHome 'a1'
+    [void](Invoke-ClaudeHook $testHome 'dispatch' (Get-DispatchInput 't1'))
+    Assert-That 'band 2 with one running and one launch allowed asks for work without a new subagent' {
+        (Get-HeldReason $testHome).Contains('without starting a subagent')
+    }
+
+    Remove-Item -LiteralPath $statePath -Force
+    Write-ClaudeUsage $testHome 40 10
+    Start-TestAgent $testHome 'a1'
+    Stop-TestAgent $testHome 'a1'
+    Assert-That 'a subagent that ended does not hold the turn' { Test-NoOutput (Get-WaitingStop $testHome) }
+    Start-TestAgent $testHome 'a1'
+    [void](Get-WaitingStop $testHome)
+    Stop-TestAgent $testHome 'a1'
+    Start-TestAgent $testHome 'a1'
+    Assert-That 'a subagent id that starts again holds the turn again' { Test-Blocked (Get-WaitingStop $testHome) }
+
+    Write-ClaudeUsage $testHome 96 10
+    Start-TestAgent $testHome 'a2'
+    $reason = Get-HeldReason $testHome
+    Assert-That 'band 4 with a subagent running asks for the waiter' { $reason.Contains('inject.ps1" claude wait s1') }
+    Assert-That 'band 4 with a subagent running does not ask for independent work' { -not $reason.Contains('still running') }
+
+    Write-ClaudeUsage $testHome 80 10
+    $reason = (ConvertFrom-OutputJson (Invoke-ClaudeHook $testHome 'stop' (Get-StopInput $false 'I stopped because of the usage limit.' $transcript))).reason
+    Assert-That 'band 2 answers a stop that cites usage with a subagent running' { $reason.Contains('Usage is not a reason to end the turn in band 2') }
+    Assert-That 'a stop that cites usage is not answered as a waiting stop' { -not $reason.Contains('still running') }
+
+    $held = Open-HeldFile $statePath 'None'
+    try {
+        Assert-That 'an unreadable session file lets the turn end without output' { Test-NoOutput (Get-WaitingStop $testHome) }
+        Assert-That 'an unreadable session file allows a launch in band 2' { Test-DispatchAllowed $testHome 't2' }
+    } finally {
+        $held.Dispose()
+    }
+}
+
+# Rewrites one field of the session state of s1.
+function Set-TestStateField {
+    param([string]$TestHome, [string]$Name, $Value)
+    $path = Get-SessionStatePath $TestHome
+    $state = Read-TestJson $path
+    if ($null -eq $Value) {
+        $state.PSObject.Properties.Remove($Name)
+    } else {
+        $state | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    }
+    Write-TestJson $path $state
+}
+
+# The context the tool hook gives for the input, or '' when it prints nothing.
+function Get-ToolText {
+    param([string]$TestHome, [string]$InputText)
+    $result = Invoke-ClaudeHook $TestHome 'tool' $InputText
+    if (@($result.Lines | Where-Object { $_ -ne '' }).Count -eq 0) {
+        return ''
+    }
+    return (ConvertFrom-OutputJson $result).hookSpecificOutput.additionalContext
+}
+
+function Get-TextLines {
+    param([string]$Text)
+    return , [string[]]($Text -split "`n")
+}
+
+function Get-UsageAge {
+    param([string]$TestHome)
+    return (Get-UnixNow) - (Read-TestJson (Get-SessionStatePath $TestHome)).usage_told
+}
+
+function Test-ToolHookRefreshesTheUsageLine {
+    Write-Host 'the tool hook repeats the usage line to the main agent after ten minutes'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $main = '{"session_id":"s1"}'
+    $band1Line = 'Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism.'
+
+    Write-ClaudeUsage $testHome 50 10
+    [void](Invoke-ClaudeHook $testHome 'prompt' $main)
+    Assert-That 'the prompt records when the main agent heard the usage line' { $age = Get-UsageAge $testHome; $age -ge -1 -and $age -lt 60 }
+    Set-TestStateField $testHome 'usage_told' ((Get-UnixNow) - 590)
+    Assert-That 'a usage line heard less than ten minutes ago is not repeated' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' $main) }
+    Set-TestStateField $testHome 'usage_told' ((Get-UnixNow) - 600)
+    Assert-That 'a usage line heard ten minutes ago is repeated in the same band' { (Get-ToolText $testHome $main) -eq $band1Line }
+    Assert-That 'the repeated line restarts the ten minutes' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' $main) }
+    Set-TestStateField $testHome 'usage_told' $null
+    Assert-That 'no record of the usage line counts as due' { (Get-ToolText $testHome $main) -eq $band1Line }
+    Set-TestStateField $testHome 'usage_told' 'oops'
+    Assert-That 'a record that is not a number counts as missing' { (Get-ToolText $testHome $main) -eq $band1Line }
+    Set-TestStateField $testHome 'usage_told' ((Get-UnixNow) - 600)
+    Assert-That 'a subagent below band 4 does not hear the refresh' {
+        Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' '{"session_id":"s1","agent_id":"a1","agent_type":"Explore"}')
+    }
+    Write-ClaudeUsage $testHome 72 10
+    Set-TestStateField $testHome 'usage_told' ((Get-UnixNow) - 300)
+    Assert-That 'a band change says the usage line once' {
+        @((Get-TextLines (Get-ToolText $testHome $main)) | Where-Object { $_.StartsWith('Usage:') }).Count -eq 1
+    }
+    Assert-That 'a band change restarts the ten minutes' { (Get-UsageAge $testHome) -lt 60 }
+}
+
+function Test-PromptGivesTheFullReminderOnce {
+    Write-Host 'Claude Code gets the full reminder once per session and a pointer after that'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $reminder = 'Unlazier rules are active for this session.'
+    $ruleFiles = [System.IO.Path]::Combine((Join-TestPath $testHome '.claude'), 'rules', 'unlazier-*.md')
+    $pointer = "Unlazier rules are active (summary given at the start of this session; rule files: $ruleFiles). Re-read the relevant rule before acting on it."
+    $band1Line = 'Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism.'
+
+    Write-ClaudeUsage $testHome 50 10
+    Assert-That 'the first prompt of a session gives the full reminder' { (Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}').Lines[0] -eq $reminder }
+    Assert-That 'the session records the full reminder' { (Read-TestJson (Get-SessionStatePath $testHome)).reminded -eq $true }
+    Assert-That 'a later prompt gives the pointer and the usage line' {
+        (@((Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}').Lines | Where-Object { $_ -ne '' }) -join "`n") -eq "$pointer`n$band1Line"
+    }
+    Assert-That 'another session gets the full reminder' { (Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s2"}').Lines[0] -eq $reminder }
+    Assert-That 'a prompt without a session id gets the full reminder' { (Invoke-Inject $testHome '.claude' 'claude' 'prompt').Lines[0] -eq $reminder }
+    Assert-That 'compaction still gives the full reminder' { (Invoke-ClaudeHook $testHome 'compact' '{"session_id":"s1"}').Lines[0] -eq $reminder }
+
+    Write-ClaudeUsage $testHome 96 10
+    $result = Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}'
+    Assert-That 'a later prompt in band 4 starts with the pointer' { $result.Lines[0] -eq $pointer }
+    Assert-That 'a later prompt in band 4 ends with the waiter command' { (Get-LastLine $result).Contains('inject.ps1" claude wait s1') }
+
+    Write-ClaudeUsage $testHome 50 10
+    $held = Open-HeldFile (Get-SessionStatePath $testHome) 'Read'
+    try {
+        Assert-That 'a session that cannot be recorded gets the full reminder on every prompt' {
+            @(1..2 | ForEach-Object { (Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}').Lines[0] } | Where-Object { $_ -eq $reminder }).Count -eq 2
+        }
+    } finally {
+        $held.Dispose()
+    }
+    $held = Open-HeldFile (Get-SessionStatePath $testHome) 'None'
+    try {
+        Assert-That 'a session state that cannot be read gives the full reminder' {
+            (Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}').Lines[0] -eq $reminder
+        }
+    } finally {
+        $held.Dispose()
+    }
+}
+
+function Get-LaunchInput {
+    param([string]$Status, [string]$AgentId = '')
+    $call = [ordered]@{ session_id = 's1'; tool_name = 'Agent'; tool_response = [pscustomobject]@{ status = $Status } }
+    if ($AgentId -ne '') {
+        $call['agent_id'] = $AgentId
+    }
+    return ConvertTo-Json -Compress -InputObject ([pscustomobject]$call)
+}
+
+$CapacityQuestion = '1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?'
+
+function Get-CapacityQuestionCount {
+    param([string]$TestHome, [string]$Status, [string]$AgentId = '')
+    return @((Get-TextLines (Get-ToolText $TestHome (Get-LaunchInput $Status $AgentId))) | Where-Object { $_ -ceq $CapacityQuestion }).Count
+}
+
+function Test-ToolHookAsksForWorkBesideALoneLaunch {
+    Write-Host 'a lone background launch in band 1 asks for work beside it'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    Write-ClaudeUsage $testHome 50 10
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Assert-That 'band 1 allows a launch silently' { Test-DispatchAllowed $testHome 't1' }
+    Assert-That 'band 1 counts the allowed launch' { (Get-StateCounts $testHome) -eq '0 1' }
+    Assert-That 'a lone background launch asks for work beside it' { (Get-CapacityQuestionCount $testHome 'async_launched') -eq 1 }
+    Start-TestAgent $testHome 'a1'
+    Assert-That 'the started subagent still counts as one' { (Get-CapacityQuestionCount $testHome 'async_launched') -eq 1 }
+    Assert-That 'a launch that did not go to the background does not ask' { (Get-CapacityQuestionCount $testHome 'completed') -eq 0 }
+    Assert-That 'a launch by a subagent does not ask' { (Get-CapacityQuestionCount $testHome 'async_launched' 'a1') -eq 0 }
+    [void](Invoke-ClaudeHook $testHome 'dispatch' (Get-DispatchInput 't2'))
+    Assert-That 'two launches sent in one message do not ask' { (Get-CapacityQuestionCount $testHome 'async_launched') -eq 0 }
+
+    Remove-Item -LiteralPath (Get-SessionStatePath $testHome) -Force
+    Assert-That 'a launch that was never counted does not ask' { (Get-CapacityQuestionCount $testHome 'async_launched') -eq 0 }
+    Write-ClaudeUsage $testHome 80 10
+    [void](Invoke-ClaudeHook $testHome 'dispatch' (Get-DispatchInput 't3'))
+    Assert-That 'a lone launch in band 2 does not ask' { (Get-CapacityQuestionCount $testHome 'async_launched') -eq 0 }
+}
+
+# The tool hook input of a call of the given tool with the given input, by the main agent or by the
+# given subagent.
+function Get-CallInput {
+    param([string]$Tool, $ToolInput, [string]$AgentId = '')
+    $call = [ordered]@{ session_id = 's1'; tool_name = $Tool; tool_input = $ToolInput }
+    if ($AgentId -ne '') {
+        $call['agent_id'] = $AgentId
+    }
+    return ConvertTo-Json -Compress -Depth 5 -InputObject ([pscustomobject]$call)
+}
+
+function Get-CommandInput {
+    param([string]$Command, [string]$AgentId = '')
+    return Get-CallInput 'Bash' ([pscustomobject]@{ command = $Command }) $AgentId
+}
+
+function Test-CommitRuleGiven {
+    param([string]$TestHome, [string]$Command, [string]$AgentId = '')
+    return @((Get-TextLines (Get-ToolText $TestHome (Get-CommandInput $Command $AgentId))) | Where-Object { $_ -match '^## .*Commit Messages$' }).Count -eq 1
+}
+
+function Test-RuleSectionsAtTheirStep {
+    Write-Host 'the hook gives a rule section at the step it governs, once per turn'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $header = 'Unlazier rule for this step:'
+    $band1Line = 'Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism.'
+    $agentCall = Get-CallInput 'Agent' ([pscustomobject]@{})
+    $parallelismRule = [System.IO.File]::ReadAllLines([System.IO.Path]::Combine($RepositoryDirectory, 'rules', 'parallelism.md'))
+    $principles = [System.IO.File]::ReadAllLines([System.IO.Path]::Combine($RepositoryDirectory, 'AGENTS.md'))
+
+    Assert-That 'the parallelism rule has the delegation bullet' { @($parallelismRule | Where-Object { $_.StartsWith('- **Delegate by Criteria**') }).Count -eq 1 }
+    Assert-That 'the parallelism rule has the bullet against stopping over usage' {
+        @($parallelismRule | Where-Object { $_.StartsWith('- **Usage Is Not a Reason to Stop**') }).Count -eq 1
+    }
+    Assert-That 'AGENTS.md has the Commit Messages section' { @($principles | Where-Object { $_ -match '^## ([0-9]+\. )?Commit Messages$' }).Count -eq 1 }
+
+    Write-ClaudeUsage $testHome 50 10
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    $lines = Get-TextLines (Get-ToolText $testHome $agentCall)
+    Assert-That 'the first Agent call of a turn gives the delegation rule under the header' { $lines[0] -eq $header }
+    Assert-That 'the delegation rule starts with its bullet' { $lines[1].StartsWith('- **Delegate by Criteria**') }
+    Assert-That 'the delegation rule keeps its nested bullets' { @($lines | Where-Object { $_.StartsWith('    - Do it yourself:') }).Count -eq 1 }
+    Assert-That 'the delegation rule stops before the next bullet' { @($lines | Where-Object { $_.Contains('Read the Band') }).Count -eq 0 }
+    Assert-That 'the usage line follows the delegation rule' { $lines[$lines.Count - 1] -eq $band1Line }
+    Assert-That 'the second Agent call of the turn is silent' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' $agentCall) }
+    Assert-That "a subagent's Agent call does not give it" {
+        Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' (Get-CallInput 'Agent' ([pscustomobject]@{}) 'a1'))
+    }
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Write-ClaudeUsage $testHome 72 10
+    $lines = Get-TextLines (Get-ToolText $testHome $agentCall)
+    Assert-That 'a new turn gives the delegation rule again' { @($lines | Where-Object { $_.StartsWith('- **Delegate by Criteria**') }).Count -eq 1 }
+    Assert-That 'a band change with the rule gives the usage line once' { @($lines | Where-Object { $_.StartsWith('Usage:') }).Count -eq 1 }
+
+    $lines = Get-TextLines (Get-ToolText $testHome (Get-CommandInput 'git commit -m "feat: x"'))
+    Assert-That 'a git commit gives the commit rule under the header' { $lines[0] -eq $header }
+    Assert-That 'the commit rule starts with its heading' { $lines[1] -match '^## .*Commit Messages$' }
+    Assert-That 'the commit rule stops before the next section' {
+        @($lines | Where-Object { $_.StartsWith('---') -or $_.Contains('Communication Brevity') -or $_.StartsWith('Usage:') }).Count -eq 0
+    }
+    Assert-That 'a second commit in the turn is silent' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' (Get-CommandInput 'git commit --amend')) }
+    Assert-That "a subagent's commit gives the commit rule" { Test-CommitRuleGiven $testHome 'git commit -m x' 'a1' }
+    Assert-That 'a subagent gets the commit rule once per run' { -not (Test-CommitRuleGiven $testHome 'git commit -m x' 'a1') }
+    Stop-TestAgent $testHome 'a1'
+    Start-TestAgent $testHome 'a1'
+    Assert-That 'a subagent that starts again gets it again' { Test-CommitRuleGiven $testHome 'git commit -m x' 'a1' }
+    Assert-That 'git -C dir commit counts' { Test-CommitRuleGiven $testHome 'git -C /tmp/x commit -m x' 'r1' }
+    Assert-That 'git -c key=value commit counts' { Test-CommitRuleGiven $testHome 'git -c user.name=x commit -m x' 'r2' }
+    Assert-That 'a commit after && counts' { Test-CommitRuleGiven $testHome 'cd x && git commit -m x' 'r3' }
+    Assert-That 'a commit after ; counts' { Test-CommitRuleGiven $testHome 'make; git commit -m x' 'r4' }
+    Assert-That 'a commit after | counts' { Test-CommitRuleGiven $testHome 'printf x | git commit -F -' 'r5' }
+    Assert-That 'a commit on a new line counts' { Test-CommitRuleGiven $testHome "make`ngit commit -m x" 'r6' }
+    Assert-That 'git commit-tree does not count' { -not (Test-CommitRuleGiven $testHome 'git commit-tree abc' 'r7') }
+    Assert-That 'gitcommit does not count' { -not (Test-CommitRuleGiven $testHome 'gitcommit -m x' 'r8') }
+    Assert-That 'git log does not count' { -not (Test-CommitRuleGiven $testHome 'git log --oneline' 'r9') }
+
+    Write-ClaudeUsage $testHome 50 10
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Start-TestAgent $testHome 'w1'
+    $lines = Get-TextLines (Get-HeldReason $testHome)
+    Assert-That 'the first waiting stop of a turn keeps its reason on the first line' { $lines[0].Contains('still running') }
+    Assert-That 'the first waiting stop of a turn adds the rule against stopping on a new line' {
+        $lines[1].StartsWith('- **Usage Is Not a Reason to Stop**')
+    }
+    Start-TestAgent $testHome 'w2'
+    Assert-That 'a second waiting stop in the turn does not repeat it' { -not (Get-HeldReason $testHome).Contains('Usage Is Not a Reason to Stop') }
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Start-TestAgent $testHome 'w3'
+    Assert-That 'a new turn adds it again' { (Get-HeldReason $testHome).Contains('- **Usage Is Not a Reason to Stop**') }
+
+    Remove-Item -LiteralPath (Join-TestPath $testHome '.claude/rules/unlazier-parallelism.md'), (Join-TestPath $testHome '.claude/unlazier/AGENTS.md') -Force
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    $result = Invoke-ClaudeHook $testHome 'tool' $agentCall
+    Assert-That 'a missing rule file gives the usage line alone, without errors' {
+        $result.ExitCode -eq 0 -and $result.Errors.Count -eq 0 -and (ConvertFrom-OutputJson $result).hookSpecificOutput.additionalContext -eq $band1Line
+    }
+    Assert-That 'a missing AGENTS.md gives nothing after a commit' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' (Get-CommandInput 'git commit -m x')) }
+    Start-TestAgent $testHome 'w4'
+    Assert-That 'a missing rule file leaves the waiting stop reason alone' { (Get-TextLines (Get-HeldReason $testHome)).Count -eq 1 }
+    Write-TestFile (Join-TestPath $testHome '.claude/rules/unlazier-parallelism.md') "- **Other** text`n"
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Assert-That 'a rule file without the anchor gives no rule' { -not (Get-ToolText $testHome $agentCall).Contains($header) }
+}
+
+function Get-SkillInput {
+    param($Skill, [string]$AgentId = '')
+    return Get-CallInput 'Skill' ([pscustomobject]@{ skill = $Skill }) $AgentId
+}
+
+function Get-RecordedSkills {
+    param([string]$TestHome)
+    return (@((Read-TestJson (Get-SessionStatePath $TestHome)).skills.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object) -join ','
+}
+
+function Test-ToolHookRecordsSkills {
+    Write-Host 'the tool hook records the skills that agents invoke'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    Write-ClaudeUsage $testHome 50 10
+    [void](Invoke-ClaudeHook $testHome 'prompt' '{"session_id":"s1"}')
+    Assert-That 'a skill call is silent' { Test-NoOutput (Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput 'superpowers:brainstorming')) }
+    Assert-That "the main agent's skill is recorded" { (Get-RecordedSkills $testHome) -eq 'superpowers:brainstorming' }
+    [void](Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput 'review' 'a1'))
+    Assert-That "a subagent's skill is recorded" { (Get-RecordedSkills $testHome) -eq 'review,superpowers:brainstorming' }
+    foreach ($skill in @('', 42, @('review'), ('a' * 129))) {
+        [void](Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput $skill))
+    }
+    [void](Invoke-ClaudeHook $testHome 'tool' (Get-CallInput 'Read' ([pscustomobject]@{ skill = 'read' })))
+    Assert-That 'empty, non-string, too long, and non-Skill names are not recorded' { (Get-RecordedSkills $testHome) -eq 'review,superpowers:brainstorming' }
+    [void](Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput ('b' * 128)))
+    Assert-That 'a name of 128 characters is recorded' { @((Read-TestJson (Get-SessionStatePath $testHome)).skills.PSObject.Properties).Count -eq 3 }
+
+    Set-TestStateField $testHome 'skills' @('x')
+    Set-TestStateField $testHome 'sections' ([pscustomobject]@{ main = 'x'; a1 = @('commit') })
+    [void](Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput 'again'))
+    Assert-That 'damaged skills start over empty' { (Get-RecordedSkills $testHome) -eq 'again' }
+    Assert-That 'a damaged list of sections counts as empty' {
+        $sections = (Read-TestJson (Get-SessionStatePath $testHome)).sections
+        @($sections.PSObject.Properties).Count -eq 2 -and @($sections.main).Count -eq 0 -and (@($sections.a1) -join ',') -eq 'commit'
+    }
+    Set-TestStateField $testHome 'sections' 'x'
+    [void](Invoke-ClaudeHook $testHome 'tool' (Get-SkillInput 'later'))
+    Assert-That 'damaged sections start over empty' { @((Read-TestJson (Get-SessionStatePath $testHome)).sections.PSObject.Properties).Count -eq 0 }
 }
 
 # A Start-Sleep that records how long the waiter asked to sleep and the session state at that
@@ -1534,6 +1939,216 @@ function Test-UpgradeRemovesObsoletePayload {
     }
 }
 
+$GatePrefix = 'Project gate (.unlazier/gates.json): '
+
+# Runs the gate event from a project folder, as Claude Code does, with the given hook input.
+function Invoke-GateHook {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    Push-Location -LiteralPath $Folder
+    try {
+        return Invoke-ClaudeHook $TestHome 'gate' $InputText
+    } finally {
+        Pop-Location
+    }
+}
+
+function Test-GateDeniesCall {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    $output = (ConvertFrom-OutputJson (Invoke-GateHook $TestHome $Folder $InputText)).hookSpecificOutput
+    return $output.hookEventName -eq 'PreToolUse' -and $output.permissionDecision -eq 'deny'
+}
+
+function Get-GateDenial {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return (ConvertFrom-OutputJson (Invoke-GateHook $TestHome $Folder $InputText)).hookSpecificOutput.permissionDecisionReason
+}
+
+# An allowed call prints nothing and succeeds: any other status could block it in Claude Code.
+function Test-GateAllowsCall {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return Test-NoOutput (Invoke-GateHook $TestHome $Folder $InputText)
+}
+
+function Get-GateErrors {
+    param([string]$TestHome, [string]$Folder, [string]$InputText)
+    return (@((Invoke-GateHook $TestHome $Folder $InputText).Errors) -join "`n")
+}
+
+function Get-BashCallInput {
+    param([string]$Command, [string]$Session = 's1')
+    return ConvertTo-Json -Compress -InputObject ([pscustomobject]@{
+        session_id = $Session; tool_name = 'Bash'; tool_input = [pscustomobject]@{ command = $Command } })
+}
+
+function Get-FileCallInput {
+    param([string]$Tool, [string]$Path, [string]$Field = 'file_path')
+    return ConvertTo-Json -Compress -InputObject ([pscustomobject]@{
+        session_id = 's1'; tool_name = $Tool; tool_input = [pscustomobject]@{ $Field = $Path } })
+}
+
+function Write-ProjectGates {
+    param([string]$Project, [string]$Text)
+    Write-TestFile (Join-TestPath $Project '.unlazier/gates.json') $Text
+}
+
+function Test-ProjectGatesMatchCalls {
+    Write-Host 'project gates deny the tool calls they match'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    [void][System.IO.Directory]::CreateDirectory((Join-TestPath $project 'src'))
+    $read = Get-BashCallInput 'cat src/a.ts'
+
+    Assert-That 'no gates file allows the call' { Test-GateAllowsCall $testHome $project $read }
+    Write-ProjectGates $project ('{"gates": [' +
+        '{"tool": "Bash", "command_matches": "^(cat|sed|head|tail) ", "paths": ["src/**"], "deny": "Read files under src/ with the Read tool."},' +
+        '{"tool": "Bash", "command_matches": "gh pr create", "deny": "Open pull requests from the web page."},' +
+        '{"tool": "Edit", "paths": ["docs/*.md"], "deny": "The docs are generated."},' +
+        '{"tool": "NotebookEdit", "paths": ["src/**"], "deny": "Notebooks are read-only."},' +
+        '{"tool": "WebFetch", "command_matches": ".", "deny": "Never matches a call without a command."}]}')
+
+    Assert-That 'a tool without gates is allowed' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Read' (Join-TestPath $project 'src/a.ts')) }
+    Assert-That 'a matching command is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create --fill') }
+    Assert-That 'the denial names the gates file and its message' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'gh pr create --fill')) -eq "${GatePrefix}Open pull requests from the web page."
+    }
+    Assert-That 'a command that does not match is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'gh pr list') }
+    Assert-That 'a command pattern never matches a call without a command' {
+        Test-GateAllowsCall $testHome $project '{"session_id":"s1","tool_name":"WebFetch","tool_input":{"url":"https://example.com"}}'
+    }
+    Assert-That 'a file inside the glob is denied' { Test-GateDeniesCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'docs/guide.md')) }
+    Assert-That 'a file outside the glob is allowed' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'guide.md')) }
+    Assert-That '* does not cross a slash' { Test-GateAllowsCall $testHome $project (Get-FileCallInput 'Edit' (Join-TestPath $project 'docs/api/guide.md')) }
+    Assert-That 'a notebook path is a candidate' {
+        Test-GateDeniesCall $testHome $project (Get-FileCallInput 'NotebookEdit' (Join-TestPath $project 'src/n.ipynb') 'notebook_path')
+    }
+    Assert-That 'a path gate never matches a call without a path' { Test-GateAllowsCall $testHome $project '{"session_id":"s1","tool_name":"Edit","tool_input":{}}' }
+    Assert-That 'a relative path in a command is denied' { Test-GateDeniesCall $testHome $project $read }
+    Assert-That 'a ./ path in a command is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'head -n 5 ./src/a.ts') }
+    Assert-That 'an absolute path under the root is denied' {
+        Test-GateDeniesCall $testHome $project (Get-BashCallInput "tail $(Join-TestPath $project 'src/a.ts')")
+    }
+    Assert-That 'a backslash path is compared with slashes' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat src\a.ts') }
+    Assert-That 'a double-quoted path is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat "src/a.ts"') }
+    Assert-That 'a single-quoted path is denied' { Test-GateDeniesCall $testHome $project (Get-BashCallInput "sed -n 1p 'src/a.ts'") }
+    Assert-That '** crosses slashes' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'cat src/deep/er/a.ts') }
+    Assert-That 'the pattern without the path is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'cat README.md') }
+    Assert-That 'the path without the pattern is allowed' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'grep -n x src/a.ts') }
+    Assert-That 'the first denying gate wins' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'cat src/a.ts; gh pr create')) -eq "${GatePrefix}Read files under src/ with the Read tool."
+    }
+    Assert-That 'a subagent call is gated' {
+        Test-GateDeniesCall $testHome $project '{"session_id":"s1","agent_id":"a1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"cat src/a.ts"}}'
+    }
+    Assert-That 'the gate event is only for Claude' { (Invoke-Inject $testHome '.claude' 'codex' 'gate').ExitCode -eq 2 }
+
+    # Git may be missing where the suite runs locally; the CI runners have it.
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $ErrorActionPreference = 'Continue'
+        & git -c init.defaultBranch=main -C $project init -q 2>&1 | Out-Null
+        $root = [System.IO.Path]::GetFullPath((& git -C $project rev-parse --show-toplevel))
+        Assert-That 'the root is the repository top level from a subfolder' {
+            Test-GateDeniesCall $testHome (Join-TestPath $project 'src') (Get-FileCallInput 'Edit' (Join-TestPath $root 'docs/guide.md'))
+        }
+    }
+}
+
+function Test-ProjectGatesRequireSkills {
+    Write-Host 'a project gate with a skill is satisfied once the skill ran in the session'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    $state = Get-SessionStatePath $testHome
+    Write-ProjectGates $project ('{"gates": [' +
+        '{"tool": "Bash", "command_matches": "gh pr create", "requires_skill": "review", "deny": "Run the review skill first."},' +
+        '{"tool": "Bash", "command_matches": "git push", "requires_skill": "requesting-code-review", "deny": "Request a code review first."}]}')
+
+    Assert-That 'the gate denies before the skill ran' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Write-TestFile $state '{"skills": {"prereview": true, "review-later": true}}'
+    Assert-That 'another skill that contains the name does not count' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Write-TestFile $state '{"skills": {"review": true}}'
+    Assert-That 'the gate allows once the skill ran' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'gh pr create') }
+    Assert-That 'another session still needs the skill' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'gh pr create' 's2') }
+    Assert-That 'a satisfied gate lets a later gate deny' {
+        (Get-GateDenial $testHome $project (Get-BashCallInput 'gh pr create && git push')) -eq "${GatePrefix}Request a code review first."
+    }
+    Write-TestFile $state '{"skills": {"superpowers:requesting-code-review": true}}'
+    Assert-That 'a plugin skill satisfies its plain name' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'git push') }
+    Write-TestFile $state '{"skills": ["requesting-code-review"]}'
+    Assert-That 'skills of the wrong shape count as none' { Test-GateDeniesCall $testHome $project (Get-BashCallInput 'git push') }
+}
+
+function Test-ProjectGatesUntrustedFiles {
+    Write-Host 'project gates keep control characters out and never block by accident'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $project = Join-TestPath $testHome 'project'
+    $delete = Get-BashCallInput 'rm -rf build'
+    $emoji = [char]::ConvertFromUtf32(0x1F600)
+    $ignoring = 'inject.ps1: ignoring .unlazier/gates.json: '
+
+    $deny = 'Stop' + [char]7 + ' here' + [char]0x202E + "`n now" + ($emoji * 400)
+    Write-ProjectGates $project (ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ gates = @([pscustomobject]@{ tool = 'Bash'; deny = $deny }) }))
+    Assert-That 'the message loses control characters and stops at 300 characters' {
+        (Get-GateDenial $testHome $project $delete) -eq (ConvertTo-ConsoleText "${GatePrefix}Stop here now$($emoji * 287)...")
+    }
+
+    Write-ProjectGates $project '{"gates": ['
+    Assert-That 'invalid JSON allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'invalid JSON is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is not valid JSON" }
+    Write-ProjectGates $project '[{"tool": "Bash", "deny": "Not in an object."}]'
+    Assert-That 'a file that is not an object allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'a file that is not an object is reported' {
+        (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is not a JSON object with a gates array"
+    }
+    Write-ProjectGates $project ('{"gates": [{"tool": "Bash", "deny": "Too large."}], "padding": "' + ('0' * 70000) + '"}')
+    Assert-That 'an oversized file allows the call' { Test-GateAllowsCall $testHome $project $delete }
+    Assert-That 'an oversized file is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it is larger than 65536 bytes" }
+    Write-ProjectGates $project '{"gates": [{"tool": "Bash", "deny": "Unreadable."}]}'
+    # Windows has no chmod; a file another process holds without sharing cannot be read either.
+    $lock = [System.IO.File]::Open((Join-TestPath $project '.unlazier/gates.json'), 'Open', 'ReadWrite', 'None')
+    try {
+        Assert-That 'an unreadable file allows the call' { Test-GateAllowsCall $testHome $project $delete }
+        Assert-That 'an unreadable file is reported' { (Get-GateErrors $testHome $project $delete) -eq "${ignoring}it cannot be read" }
+    } finally {
+        $lock.Dispose()
+    }
+
+    Write-ProjectGates $project ('{"gates": [{"tool": "Bash"}, {"tool": "Bash", "deny": ""}, 7,' +
+        '{"tool": "Bash", "paths": "src/**", "deny": "Paths must be a list."},' +
+        '{"tool": "Bash", "command_matches": "(", "deny": "Invalid pattern."}, {"tool": "Bash", "command_matches": "^rm ", "deny": "Do not delete."}]}')
+    Assert-That 'malformed gates and an invalid pattern deny nothing' { Test-GateAllowsCall $testHome $project (Get-BashCallInput 'ls') }
+    Assert-That 'a valid gate after them still denies' { (Get-GateDenial $testHome $project $delete) -eq "${GatePrefix}Do not delete." }
+    Assert-That 'malformed gates are skipped silently' { (Get-GateErrors $testHome $project $delete) -eq '' }
+    $fifty = @(1..50 | ForEach-Object { '{"tool": "Read", "deny": "Not this one."}' }) -join ','
+    Write-ProjectGates $project ('{"gates": [' + $fifty + ', {"tool": "Bash", "deny": "Gate 51."}]}')
+    Assert-That 'only the first 50 gates are evaluated' { Test-GateAllowsCall $testHome $project $delete }
+}
+
+function Test-ProjectGateHookInstalled {
+    Write-Host 'the installer registers the project gate hook once and removes it'
+    $testHome = New-TestHome
+    $settings = Join-TestPath $testHome '.claude/settings.json'
+    $userHooks = '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"my-guard"}]}]}}'
+    Write-TestFile $settings $userHooks
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    $preToolUse = (Read-TestJson $settings).hooks.PreToolUse
+    Assert-That 'one gate hook for every tool' {
+        @($preToolUse | Where-Object { $null -eq $_.PSObject.Properties['matcher'] } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude gate') }).Count -eq 1
+    }
+    Assert-That "the user's hook for every tool is kept" { @($preToolUse | ForEach-Object { $_.hooks } | Where-Object { $_.command -eq 'my-guard' }).Count -eq 1 }
+    Assert-That 'the subagent gate stays next to it' {
+        @($preToolUse | Where-Object { $_.matcher -eq 'Agent' } | ForEach-Object { $_.hooks } |
+            Where-Object { $_.command.Contains('inject.ps1" claude dispatch') }).Count -eq 1
+    }
+    Assert-That 'the question alert stays next to it' { Test-HasAlertHook $settings 'PreToolUse' 'AskUserQuestion' }
+    [void](Invoke-Uninstaller $testHome @('-Harness', 'claude'))
+    Assert-That "uninstall leaves only the user's hook" { (ConvertTo-Json -InputObject (Read-TestJson $settings) -Depth 10 -Compress) -eq $userHooks }
+}
+
 function Test-StatusLineSavesUsage {
     Write-Host 'Claude status line shows and saves usage'
     $testHome = New-TestHome
@@ -1604,6 +2219,110 @@ function Test-StatusLineUpgrade {
     }
 }
 
+# Writes the usage file as an earlier status line run left it, with the given reset times.
+function Write-SavedUsage {
+    param([string]$TestHome, [long]$FiveHourResetsAt, [long]$WeeklyResetsAt)
+    Write-TestJson (Join-TestPath $TestHome '.claude/state/rate_limits.json') ([pscustomobject]@{
+        captured_at = (Get-UnixNow) - 60
+        five_hour = [pscustomobject]@{ used_percentage = 87; resets_at = $FiveHourResetsAt }
+        seven_day = [pscustomobject]@{ used_percentage = 40; resets_at = $WeeklyResetsAt }
+    })
+}
+
+# Runs the installed status line with the given rate_limits, as Claude Code sends them.
+function Invoke-StatusLine {
+    param([string]$TestHome, $RateLimits)
+    $payload = ConvertTo-Json -Depth 10 -Compress -InputObject ([pscustomobject]@{ rate_limits = $RateLimits })
+    [void](Invoke-TestScript $TestHome (Join-TestPath $TestHome '.claude/unlazier/claude-statusline.ps1') @() $payload)
+}
+
+# True when the saved file holds only the capture time and the weekly window of the payload.
+function Test-SavedWeeklyOnly {
+    param([string]$Path, [long]$Now)
+    $saved = Read-TestJson $Path
+    return @($saved.PSObject.Properties).Count -eq 2 -and $null -ne $saved.captured_at -and
+        $saved.seven_day.used_percentage -eq 41 -and $saved.seven_day.resets_at -eq ($Now + 86400)
+}
+
+function Test-StatusLineKeepsWindowAfterReset {
+    Write-Host 'the status line keeps a window that has just reset until its next reading'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $now = Get-UnixNow
+    $stateFile = Join-TestPath $testHome '.claude/state/rate_limits.json'
+    # Right after a window resets, Claude Code sends a payload without it.
+    $weeklyOnly = [pscustomobject]@{ seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } }
+
+    Write-SavedUsage $testHome ($now - 60) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window missing right after its saved reset is kept' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 87 -and $saved.five_hour.resets_at -eq ($now - 60)
+    }
+    Assert-That 'the other window and the capture time are the new ones' {
+        $saved = Read-TestJson $stateFile
+        $saved.seven_day.used_percentage -eq 41 -and $saved.captured_at -ge $now
+    }
+    Assert-That 'the hook reads the kept window as 0%' {
+        (Get-LastLine (Invoke-Inject $testHome '.claude' 'claude' 'prompt')).Contains('Usage: 5h 0% | weekly 41% ')
+    }
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'the window is kept again while it stays missing' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 87 -and $saved.five_hour.resets_at -eq ($now - 60)
+    }
+
+    Write-SavedUsage $testHome ($now + 3600) ($now - 60)
+    Invoke-StatusLine $testHome ([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 13; resets_at = $now + 3600 } })
+    Assert-That 'the weekly window is kept the same way' {
+        $saved = Read-TestJson $stateFile
+        $saved.seven_day.used_percentage -eq 40 -and $saved.seven_day.resets_at -eq ($now - 60) -and
+            $saved.five_hour.used_percentage -eq 13
+    }
+
+    Write-SavedUsage $testHome ($now + 600) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window missing before its saved reset is saved as missing' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-SavedUsage $testHome ($now - 1000) ($now + 86400)
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a window whose reset passed more than 900 seconds ago is saved as missing' {
+        Test-SavedWeeklyOnly $stateFile $now
+    }
+
+    Write-SavedUsage $testHome ($now - 60) ($now + 86400)
+    Invoke-StatusLine $testHome ([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 3; resets_at = $now + 18000 }
+        seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } })
+    Assert-That 'a window in the payload replaces the saved one' {
+        $saved = Read-TestJson $stateFile
+        $saved.five_hour.used_percentage -eq 3 -and $saved.five_hour.resets_at -eq ($now + 18000)
+    }
+}
+
+function Test-StatusLineSavesPayloadWithoutSavedWindow {
+    Write-Host 'the status line saves the payload as is when the saved file has no window to keep'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+    $now = Get-UnixNow
+    $stateFile = Join-TestPath $testHome '.claude/state/rate_limits.json'
+    $weeklyOnly = [pscustomobject]@{ seven_day = [pscustomobject]@{ used_percentage = 41; resets_at = $now + 86400 } }
+
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'no saved file' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-TestFile $stateFile 'garbage'
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a saved file that is not JSON' { Test-SavedWeeklyOnly $stateFile $now }
+
+    Write-TestJson $stateFile @([pscustomobject]@{
+        five_hour = [pscustomobject]@{ used_percentage = 87; resets_at = $now - 60 }
+    })
+    Invoke-StatusLine $testHome $weeklyOnly
+    Assert-That 'a saved file that is not one JSON object' { Test-SavedWeeklyOnly $stateFile $now }
+}
+
 $originalEnvironment = @{}
 foreach ($name in $IsolatedVariables) {
     $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -1634,12 +2353,25 @@ try {
     Test-DispatchGateCountsRunningSubagents
     Test-ToolHookAnnouncesBandChanges
     Test-StopHook
+    Test-StopHookHoldsWaitingStop
+    Test-WaitingStopCountsAsTheGate
+    Test-ToolHookRefreshesTheUsageLine
+    Test-PromptGivesTheFullReminderOnce
+    Test-ToolHookAsksForWorkBesideALoneLaunch
+    Test-RuleSectionsAtTheirStep
+    Test-ToolHookRecordsSkills
     Test-Waiter
     Test-UpgradeReplacesClaudeUsageHooks
     Test-UpgradeRemovesObsoletePayload
+    Test-ProjectGatesMatchCalls
+    Test-ProjectGatesRequireSkills
+    Test-ProjectGatesUntrustedFiles
+    Test-ProjectGateHookInstalled
     Test-StatusLineSavesUsage
     Test-StatusLineTemporaryFileUnpredictable
     Test-StatusLineUpgrade
+    Test-StatusLineKeepsWindowAfterReset
+    Test-StatusLineSavesPayloadWithoutSavedWindow
 } finally {
     foreach ($name in $IsolatedVariables) {
         [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name])

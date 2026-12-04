@@ -12,6 +12,8 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_HOME="$(dirname "$SCRIPT_DIR")"
 STATE_FILE="$CLAUDE_HOME/state/rate_limits.json"
+# How long after its reset a window missing from the payload still keeps its saved reading.
+RESET_GRACE_SECONDS=900
 
 # Renders one window as: "Session 5h: [██░░░░░░░░] 24% · resets in 1h 2m"
 # shellcheck disable=SC2016  # jq program, not a shell expansion
@@ -36,6 +38,33 @@ def window($label; $data):
 window("Session 5h"; .five_hour), window("Weekly    "; .seven_day)
 '
 
+# Builds the file to save from the payload's rate_limits and the file saved before ($saved).
+# Claude Code leaves a window out of the payload from its reset until the first response of the
+# new window. Saved as missing, the window would read as unknown usage, and the hook would pace
+# the session more strictly than its real 0% asks. So a window without a reading keeps the saved
+# one while its reset time has passed, which the hook reads as 0%. The grace period keeps a
+# window that stays missing from counting as 0% forever.
+# shellcheck disable=SC2016  # jq program, not a shell expansion
+SAVE_PROGRAM='
+def number: if type == "number" then . else null end;
+def has_reading: type == "object" and (.used_percentage | number) != null;
+def has_just_reset: type == "object" and (.resets_at | number) != null
+    and .resets_at <= $captured_at and $captured_at - .resets_at <= $grace;
+reduce ("five_hour", "seven_day") as $name ({captured_at: $captured_at} + .;
+    if (.[$name] | has_reading | not) and ($saved[$name] | has_just_reset) then .[$name] = $saved[$name]
+    else . end)
+'
+
+# Prints the file saved before, or {} when it is missing, unreadable, or not one JSON object:
+# there is then no window to keep. The output of a failed jq is dropped because jq still prints
+# a result for a file it could not open.
+read_saved_rate_limits() {
+    local saved
+    saved="$(jq -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else {} end' "$STATE_FILE" 2>/dev/null)" \
+        || saved='{}'
+    printf '%s' "$saved"
+}
+
 # Two status lines can refresh at the same moment, so each writes its own temporary file and
 # moves it into place in one step.
 save_rate_limits() {
@@ -44,7 +73,8 @@ save_rate_limits() {
     mkdir -p "$state_folder" || return 1
     temporary_file="$(mktemp "$state_folder/.rate_limits.XXXXXX")" || return 1
     if printf '%s' "$rate_limits" \
-        | jq -c --argjson captured_at "$(date +%s)" '{captured_at: $captured_at} + .' > "$temporary_file" \
+        | jq -c --argjson captured_at "$(date +%s)" --argjson saved "$(read_saved_rate_limits)" \
+            --argjson grace "$RESET_GRACE_SECONDS" "$SAVE_PROGRAM" > "$temporary_file" \
         && mv "$temporary_file" "$STATE_FILE"; then
         return 0
     fi

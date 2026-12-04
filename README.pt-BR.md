@@ -15,7 +15,7 @@ Assistentes de IA para programação são poderosos, mas costumam pegar atalhos.
 O Unlazier é um conjunto de regras que faz esses assistentes trabalharem com mais cuidado. Você instala uma vez, e todas as ferramentas de IA para programação que você usa passam a seguir as mesmas regras em todos os projetos.
 
 - **Uma instalação, nove ferramentas:** Claude Code, Codex CLI, Gemini CLI, Devin, Kiro, Cline, OpenCode, Amp e GitHub Copilot CLI, no Linux, no macOS e no Windows.
-- **Regras que continuam valendo:** em toda ferramenta que permite, um lembrete curto as repete a cada mensagem, para que sessões longas não se desviem.
+- **Regras que continuam valendo:** em toda ferramenta que permite, um lembrete curto as repete a cada mensagem, para que sessões longas não se desviem. No Claude Code, ele vem uma vez por sessão, e algumas regras voltam no passo a que se aplicam.
 - **Ritmo de acordo com os seus limites de uso:** o assistente trabalha em paralelo quando há folga e desacelera à medida que as suas janelas de 5 horas e semanal vão enchendo. No Claude Code, ele então espera sozinho pelo reinício e retoma o trabalho, e hooks impõem cada etapa.
 - **Alertas sonoros:** três bipes quando o assistente precisa de você ou termina a vez dele.
 - **Seguro para testar:** ele acrescenta às suas configurações em vez de substituí-las, e o desinstalador remove só o que adicionou.
@@ -43,7 +43,7 @@ O Unlazier adiciona quatro camadas a cada ferramenta. Todas as ferramentas receb
 | Camada | O que faz | Por que importa |
 |--------|-----------|-----------------|
 | **1. Regras** | Coloca as regras na pasta de regras da ferramenta, um arquivo pequeno por regra, ou no arquivo de instruções globais quando a ferramenta não tem pasta de regras. O assistente as lê no início de cada sessão. | O assistente sabe o que se espera dele desde a primeira mensagem. |
-| **2. Lembrete** | Reenvia um resumo curto das regras a cada mensagem sua, e os princípios principais de novo depois que a conversa é compactada (o Claude Code recarrega os arquivos de regras sozinho, então nele só o resumo volta). Quando o projeto tem o próprio arquivo de regras (`CLAUDE.md`, `AGENTS.md` ou `GEMINI.md`), também cita esse arquivo e as seções dele. | Em sessões longas, as instruções do início perdem peso conforme a conversa cresce. O lembrete mantém as regras frescas. |
+| **2. Lembrete** | Reenvia um resumo curto das regras a cada mensagem sua, e os princípios principais de novo depois que a conversa é compactada. O Claude Code recebe o resumo com a primeira mensagem de uma sessão e depois de uma compactação (ele recarrega os arquivos de regras sozinho), e uma linha curta com as mensagens seguintes. Quando o projeto tem o próprio arquivo de regras (`CLAUDE.md`, `AGENTS.md` ou `GEMINI.md`), também cita esse arquivo e as seções dele. | Em sessões longas, as instruções do início perdem peso conforme a conversa cresce. O lembrete mantém as regras frescas. |
 | **3. Uso** | Acrescenta ao lembrete uma linha dizendo quanto dos seus limites de uso de 5 horas e semanal já foi consumido, e qual faixa de uso se aplica. | O assistente pode rodar tarefas em paralelo quando há folga, desacelerar antes de você atingir um limite e, no Claude Code, esperar o reinício e continuar. |
 | **4. Alertas** | Toca três bipes curtos quando o assistente pede sua permissão, faz uma pergunta ou termina a vez dele. | Você pode fazer outra coisa enquanto ele trabalha e voltar quando ele precisar de você. |
 
@@ -167,6 +167,8 @@ No Windows, `~` significa a sua pasta de usuário (`C:\Users\<você>`).
 
 Se você mudou o lugar das configurações de uma ferramenta com a variável de ambiente dela (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `KIRO_HOME`), o instalador usa esse lugar.
 
+Um dos hooks do Claude Code é um hook `PreToolUse` que roda antes de cada chamada de ferramenta. Ele impõe os [gates de projeto](#gates-de-projeto) que um projeto declara e não faz nada num projeto que não tem nenhum.
+
 ## Limites de uso e trabalho em paralelo
 
 Assinaturas como as do Claude e do ChatGPT limitam quanto você pode usar numa janela de 5 horas e numa semana. O Unlazier coloca cada janela numa de quatro faixas, e a mais restritiva das duas define como o assistente trabalha:
@@ -185,8 +187,9 @@ Agentes auxiliares iniciados numa faixa anterior continuam rodando até terminar
 **Imposto, não só pedido (Claude Code):** hooks mantêm as faixas sem depender da memória do assistente.
 
 - Um hook nos agentes auxiliares bloqueia os que a faixa não permite, contando os que ainda estão rodando.
-- Um hook após cada chamada de ferramenta, no assistente e nos agentes auxiliares dele, acrescenta a linha de uso quando a faixa muda e, na faixa 4, diz aos agentes auxiliares para encerrar. Fora isso, ele não imprime nada, então não gasta tokens.
-- Um hook no fim do turno impede que a faixa 4 termine sem o processo de espera e segura o turno uma vez quando o assistente tenta encerrá-lo por causa do uso nas faixas 2 e 3.
+- Um hook após cada chamada de ferramenta, no assistente e nos agentes auxiliares dele, acrescenta a linha de uso quando a faixa muda, ou quando a última tem 10 minutos ou mais, e, na faixa 4, diz aos agentes auxiliares para encerrar. Na maioria das chamadas de ferramenta, ele não imprime nada e não gasta tokens.
+- Na faixa 1, o mesmo hook acrescenta uma linha depois que o assistente inicia um agente auxiliar em segundo plano e isso deixa exatamente um rodando. A linha pergunta se há trabalho independente para outro agente auxiliar, ou para a própria sessão, enquanto aquele roda. Ela nunca bloqueia.
+- Um hook no fim do turno impede que a faixa 4 termine sem o processo de espera e segura o turno uma vez quando o assistente tenta encerrá-lo por causa do uso nas faixas 2 e 3. Nas faixas 1 a 3, também segura o turno uma vez quando ainda há agentes auxiliares rodando, para o assistente procurar trabalho independente antes de esperar, e a mensagem dele então traz a regra "Usage Is Not a Reason to Stop" (o uso não é motivo para parar); os mesmos agentes auxiliares nunca o seguram duas vezes.
 
 No Codex CLI, o hook nos agentes auxiliares os bloqueia nas faixas 3 e 4.
 
@@ -207,11 +210,11 @@ Quando paraleliza, ele prefere, nesta ordem e só entre tarefas que não entram 
     {"captured_at": 1794668291, "five_hour": {"used_percentage": 24, "resets_at": 1794683400}, "seven_day": {"used_percentage": 60, "resets_at": 1794978000}}
     ```
 
-    `captured_at` é o horário atual em segundos. Os dados de uso só existem nos planos de assinatura do Claude, não com chave de API. A linha de uso também chega após qualquer chamada de ferramenta que mude a faixa, então o assistente vê o uso subir durante um turno longo.
+    `captured_at` é o horário atual em segundos. Os dados de uso só existem nos planos de assinatura do Claude, não com chave de API. A linha de uso também chega após qualquer chamada de ferramenta que mude a faixa, ou que venha 10 minutos ou mais depois da última linha de uso, então o assistente vê o uso subir durante um turno longo, inclusive dentro de uma faixa.
 - **Codex CLI** grava o uso no próprio log de sessão, que o lembrete lê. Não é preciso configurar nada. A linha de uso também chega após cada chamada de subagente.
 - **As outras ferramentas** não expõem o uso, então o lembrete diz `Usage: unknown`, e vale a faixa 2.
 
-Uma leitura com mais de 15 minutos conta como desconhecida. Uma janela cujo horário de reinício já passou conta como 0% até a próxima leitura.
+Uma leitura com mais de 15 minutos conta como desconhecida. Uma janela cujo horário de reinício já passou conta como 0% até a próxima leitura. Logo depois que uma janela reinicia, o Claude Code pode omitir essa janela por um instante; a status line do Unlazier mantém a janela que acabou de reiniciar, que conta como 0%, por até 15 minutos ou até chegar uma nova leitura, para que a leitura não vire desconhecida.
 
 ## Alertas sonoros
 
@@ -257,6 +260,18 @@ As regras vão para `~/.claude/rules/`, e não para o `~/.claude/CLAUDE.md`: a A
 
 O Claude Code pede que você confie numa pasta antes de rodar hooks nela; o lembrete começa a funcionar depois que você aceita. Os dados de uso precisam de uma assinatura do Claude e de uma status line (veja [Limites de uso](#limites-de-uso-e-trabalho-em-paralelo)).
 
+O lembrete vem com a primeira mensagem de uma sessão e de novo depois de uma compactação. As mensagens seguintes, e os resultados que os agentes auxiliares devolvem, que o Claude Code também trata como mensagens, recebem uma linha que aponta para as regras, mais a linha de uso. Em sessões longas, repetir o resumo a cada mensagem acrescentava um custo constante ao contexto. As outras ferramentas continuam recebendo o lembrete a cada mensagem.
+
+Algumas regras também chegam junto com o passo a que se aplicam, cada uma no máximo uma vez por turno:
+
+- "Delegate by Criteria" (delegar por critérios), junto com a linha de uso, depois da primeira chamada de agente auxiliar de um turno.
+- A seção "Commit Messages" (mensagens de commit) depois de um comando `git commit`. Ela chega com o resultado do comando, então serve para conferir e corrigir o commit, não para impedi-lo.
+- "Usage Is Not a Reason to Stop" (o uso não é motivo para parar) quando o hook no fim do turno o segura enquanto há agentes auxiliares rodando.
+
+O hook lê o texto dos arquivos de regras instalados naquele momento.
+
+Um projeto também pode declarar regras que um hook impõe; veja [Gates de projeto](#gates-de-projeto).
+
 ### Codex CLI
 
 O Codex só roda um hook novo depois que você o aprova. Abra o Codex, digite `/hooks` e aprove os hooks do Unlazier uma única vez. Se existir um arquivo chamado `AGENTS.override.md` em `~/.codex`, o Codex ignora o `AGENTS.md`, e o instalador avisa você. Por padrão, o Codex lê no máximo 32 KiB de instruções no total; as regras do Unlazier ocupam cerca de 18 KiB, então instruções de projeto muito longas podem ser cortadas. Você pode aumentar o limite com `project_doc_max_bytes` em `~/.codex/config.toml`.
@@ -293,7 +308,7 @@ O Copilot ignora o que um hook de prompt imprime, então recebe as regras e os a
 
 Os princípios em [`AGENTS.md`](AGENTS.md) definem como o assistente trabalha:
 
-1. **Think Before Coding** (pensar antes de codar): explicitar as suposições e perguntar quando algo não está claro (uma pergunta por vez, com uma resposta recomendada).
+1. **Think Before Coding** (pensar antes de codar): explicitar as suposições e perguntar quando algo não está claro (uma pergunta por vez, com uma resposta recomendada; decisões independentes podem ir juntas quando você pede).
 2. **Simplicity First** (simplicidade primeiro): a menor mudança que resolve o problema, sem abstrações especulativas.
 3. **Surgical Changes** (mudanças cirúrgicas): mexer só no que o pedido exige e seguir o estilo que já existe.
 4. **Goal-Driven Execution** (execução guiada por objetivos): definir como o sucesso é verificado e verificar antes de dizer que terminou.
@@ -317,13 +332,48 @@ As regras por tema em [`rules/`](rules/) trazem mais detalhes, cada uma com um e
 | [`documentation.md`](rules/documentation.md) | Comentários que explicam o porquê, e instruções de execução |
 | [`parallelism.md`](rules/parallelism.md) | Dosar o trabalho em paralelo pelos limites de uso, e o que delegar |
 
-O lembrete enviado a cada mensagem está em [`reminder.md`](reminder.md).
+O lembrete está em [`reminder.md`](reminder.md).
 
 ## Personalização
 
 - **Suas próprias regras globais:** escreva-as no arquivo de instruções da sua ferramenta (por exemplo `~/.claude/CLAUDE.md`), fora de qualquer bloco do Unlazier, ou em arquivos seus na pasta de regras com nomes que não comecem com `unlazier`. Elas sobrevivem a atualizações e desinstalações.
 - **Mudar as regras do Unlazier:** edite os arquivos numa cópia deste repositório e rode `./install.sh` (ou `.\install.ps1`) a partir dessa cópia. Edições feitas direto nos arquivos `unlazier-*.md` instalados ou dentro do bloco instalado são substituídas na próxima instalação.
 - **Regras de projeto:** cada ferramenta também lê instruções da pasta do seu projeto (por exemplo `AGENTS.md` ou `CLAUDE.md`); elas valem por cima das regras globais.
+
+### Gates de projeto
+
+No Claude Code, um projeto pode declarar regras que um hook impõe, chamadas de gates. Elas ficam em `.unlazier/gates.json`, na raiz do projeto. O hook do Unlazier que roda antes de cada chamada de ferramenta nega a chamada que casa com um gate e diz ao assistente o motivo. Os gates valem para o assistente e para os agentes auxiliares dele.
+
+```json
+{
+  "gates": [
+    {"tool": "Bash", "command_matches": "^(cat|sed|head|tail) ", "paths": ["src/**"],
+     "deny": "Read files under src/ with the Read tool."},
+    {"tool": "Bash", "command_matches": "gh pr create", "requires_skill": "review",
+     "deny": "Run the review skill for this branch before opening the pull request."}
+  ]
+}
+```
+
+Aqui, o primeiro gate nega um comando `cat`, `sed`, `head` ou `tail` que cite um arquivo dentro de `src/`, e o segundo nega `gh pr create` até que a skill `review` tenha sido invocada na sessão.
+
+| Campo | Obrigatório | O que significa |
+|-------|:-----------:|-----------------|
+| `tool` | Sim | O nome exato da ferramenta. |
+| `deny` | Sim | A mensagem que o assistente recebe quando o gate nega uma chamada. |
+| `command_matches` | Não | Uma expressão regular testada contra o comando da chamada. |
+| `paths` | Não | Padrões glob relativos à raiz do projeto: `**` atravessa pastas, `*` e `?` não. São comparados com o arquivo de uma ferramenta de arquivo, ou com cada palavra de um comando. |
+| `requires_skill` | Não | O nome de uma skill. O gate para de negar depois que essa skill foi invocada na sessão pela ferramenta Skill; `plugin:skill` satisfaz `skill`. |
+
+Um gate nega uma chamada quando a ferramenta casa, todas as condições que ele tem casam e a skill exigida não foi invocada. Vale o primeiro gate que negar.
+
+Limites:
+
+- O arquivo é lido até 64 KB e 50 gates. A mensagem é cortada em 300 caracteres, e os caracteres de controle são removidos dela.
+- Um arquivo ausente ou inválido, ou um gate inválido, nunca bloqueia nada.
+- As expressões regulares seguem o jq (Oniguruma) no Linux e no macOS e o .NET no Windows, então fique no que os dois têm em comum.
+- Uma skill iniciada quando você digita o slash command dela não é vista.
+- O arquivo de gates é conteúdo do repositório que pode negar chamadas de ferramenta e falar com o assistente. Revise-o como você revisaria um `CLAUDE.md` num repositório em que não confia.
 
 ## Para contribuidores
 

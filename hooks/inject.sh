@@ -2,18 +2,30 @@
 # Unlazier context hook for Linux and macOS.
 #
 # Usage: inject.sh <harness> <event>, or inject.sh claude wait <session id>
-#   prompt       prints the short reminder and the usage line; runs on every user prompt.
+#   prompt       prints the short reminder, the project rules line, and the usage line; runs on every
+#                user prompt. Claude Code, which also runs it when a subagent hands back, gets the
+#                reminder once per session and a pointer to the rule files on later prompts.
 #   compact      prints the core principles (except in Claude Code, which reloads them itself), the
 #                reminder, and the usage line; runs after context compaction, when the original
 #                instructions may have been summarized away.
 #   subagent     (Codex) prints only the usage line as PostToolUse context after each subagent call.
 #   dispatch     (Claude Code, Codex) denies a subagent call that the usage band does not allow and
+#                prints nothing otherwise; in Claude Code it counts each allowed call until its
+#                subagent starts.
+#   gate         (Claude Code) runs before every tool call, in the main agent and in subagents;
+#                denies a call that a gate of the project's .unlazier/gates.json matches and
 #                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
-#                the usage line when the band changed since that agent last heard it, and tells
-#                subagents to wrap up in band 4.
-#   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, and once when the
-#                agent ends the turn over usage in bands 2 and 3.
+#                the usage line when the band changed since that agent last heard it, or to the main
+#                agent when it last heard it USAGE_REFRESH_SECONDS ago, asks the main agent for work
+#                beside a lone background subagent in band 1, and tells subagents to wrap up in
+#                band 4. Once per turn it gives the rule that governs the step: delegation after
+#                the main agent's first Agent call, commit messages after a git commit. It also
+#                records in the session state the skills that agents invoke.
+#   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
+#                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
+#                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
+#                adds the rule against ending it over usage.
 #   agent-start, agent-stop
 #                (Claude Code) keep the count of running subagents that the gate reads in band 2.
 #   wait         (Claude Code) started by the agent in the background in band 4: sleeps once until
@@ -35,6 +47,10 @@ MAX_SECTION_TITLES=12
 MAX_TITLE_CHARACTERS=60
 MAX_TITLE_LIST_CHARACTERS=400
 MAX_PROJECT_RULES_BYTES=65536
+GATES_FILE=".unlazier/gates.json"
+MAX_GATES_BYTES=65536
+MAX_GATES=50
+MAX_GATE_MESSAGE_CHARACTERS=300
 
 # Usage bands, as in rules/parallelism.md: a rounded percentage up to the first limit is band 1, up
 # to the second band 2, up to the third band 3, and above it band 4. The stricter window sets the band.
@@ -48,6 +64,14 @@ STATE_DIR="$SCRIPT_DIR/state"
 # start (the user can refuse its permission), so their places in the count expire.
 MAX_SUBAGENT_SECONDS=18000
 MAX_RESERVATION_SECONDS=120
+# The main agent hears the usage line again after this long in the same band, so that a long turn
+# sees the percentages move.
+USAGE_REFRESH_SECONDS=600
+# A command that runs git commit: "git", any "-C <dir>" or "-c <key>=<value>" options, then the word
+# "commit", at the start of the command or of a line, or after &&, ; or |. A rare false positive
+# costs only one rule section.
+GIT_COMMIT_PATTERN='(^|&&|;|\||\n)\s*git(\s+-[Cc]\s+\S+)*\s+commit(\s|$)'
+MAX_SKILL_NAME_CHARACTERS=128
 # A stop message that gives usage as the reason, in English, Portuguese, and Spanish.
 USAGE_STOP_PATTERN='(5-hour|five-hour|weekly|usage) (window|limit)|rate limit|janela (de 5 horas|semanal|de uso)|limite (de uso|semanal)|ventana (de 5 horas|semanal|de uso)|l[ií]mite (de uso|semanal)'
 HOOK_INPUT=""
@@ -158,7 +182,11 @@ end
 
 # The session state with expired entries dropped: {agents: {<agent id>: <start epoch>},
 # reservations: [<epoch of an allowed launch not started yet>], announced: {<"main" or agent id>:
-# <band last told>}, waiter: {pid, until}}. Anything damaged starts over empty.
+# <band last told>}, held: {<agent id>: true once a stop was held while it ran}, usage_told: <epoch
+# the main agent last heard the usage line, 0 for never>, reminded: <true once the session had the
+# full reminder>, sections: {<"main" or agent id>: [<names of the rule sections given in the current
+# turn>]}, skills: {<name of a skill an agent invoked>: true}, waiter: {pid, until}}. Anything
+# damaged starts over empty.
 # shellcheck disable=SC2016
 STATE_PROGRAM='
 def current: (if type == "object" then . else {} end)
@@ -166,7 +194,59 @@ def current: (if type == "object" then . else {} end)
         then with_entries(select((.value | type) == "number" and .value > now - $max_agent_age)) else {} end)
     | .reservations = ((.reservations // []) | if type == "array"
         then map(select(type == "number" and . > now - $max_reservation_age)) else [] end)
-    | .announced = ((.announced // {}) | if type == "object" then . else {} end);
+    | .announced = ((.announced // {}) | if type == "object" then . else {} end)
+    | .held = ((.held // {}) | if type == "object" then . else {} end)
+    | .usage_told = (.usage_told | if type == "number" then . else 0 end)
+    | .sections = ((.sections // {}) | if type == "object"
+        then map_values(if type == "array" then . else [] end) else {} end)
+    | .skills = ((.skills // {}) | if type == "object" then . else {} end);
+'
+
+# The facts of a tool call that the tool event acts on, from the hook input: the tool name, whether
+# the call launched a subagent in the background, whether it ran git commit, and the name of the
+# skill it invoked (null for none, an empty name, or one longer than MAX_SKILL_NAME_CHARACTERS).
+# shellcheck disable=SC2016
+TOOL_CALL_PROGRAM='
+def field($name): if type == "object" then .[$name] else null end;
+{tool: .tool_name, launched: ((.tool_response | field("status")) == "async_launched"),
+ commit: (.tool_name == "Bash" and ((.tool_input | field("command")) | type == "string" and test($commit_pattern))),
+ skill: ((.tool_input | field("skill")) as $skill
+     | if .tool_name == "Skill" and ($skill | type) == "string" and ($skill | length) > 0
+         and ($skill | length) <= $max_skill then $skill else null end)}
+'
+
+# What the tool event owes the agent, as words separated by spaces, from the session state and the
+# facts of the call: band when the band changed since the agent heard it; usage when the main agent
+# is due the usage line (after a band change, when it last heard it USAGE_REFRESH_SECONDS ago, or
+# with the delegate section); capacity when the main agent launched a subagent in the background
+# in band 1 and it is the only one counted, running or about to start; and the names of the rule
+# sections for the step not given in this turn: delegate after an Agent call of the main agent,
+# commit after a git commit; and skill for a skill not recorded yet. Empty when nothing is owed, the
+# common case. The state of a missing file has no usage_told, so it is due.
+# shellcheck disable=SC2016
+TOOL_OWED_PROGRAM='
+((.announced[$key] // "none" | tostring) != ($band | tostring)) as $band_changed
+| ([if $key == "main" and $call.tool == "Agent" then "delegate" else empty end,
+    if $call.commit == true then "commit" else empty end] - (.sections[$key] // [])) as $sections
+| [if $band_changed then "band" else empty end,
+   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh or ($sections | index("delegate") != null))
+       then "usage" else empty end,
+   if $key == "main" and $call.tool == "Agent" and $call.launched == true and $band == 1
+       and (.agents | length) + (.reservations | length) == 1 then "capacity" else empty end]
+  + $sections
+  + [if $call.skill != null and .skills[$call.skill] != true then "skill" else empty end]
+| join(" ")
+'
+
+# Records in the session state what the tool event gives the agent, and the skill it invoked.
+# shellcheck disable=SC2016
+TOOL_RECORD_PROGRAM='
+($owed | split(" ")) as $owed
+| if $owed | index("band") then .announced[$key] = $band else . end
+| if $owed | index("usage") then .usage_told = now else . end
+| [$owed[] | select(. == "delegate" or . == "commit")] as $sections
+| if $sections == [] then . else .sections[$key] += $sections end
+| if $owed | index("skill") then .skills[$call.skill] = true else . end
 '
 
 read_claude_usage() {
@@ -278,10 +358,13 @@ is_plain_id() {
 session_file() { printf '%s/session-%s.json' "$STATE_DIR" "$1"; }
 
 # The file is slurped so that an empty file, left by a full disk for example, reads as empty state.
-# jq still prints the empty state for a missing file before failing, so that case is handled first.
+# jq still prints the empty state for a file it cannot open before failing, so its output is printed
+# only when it succeeds: callers always get exactly one document.
 read_state() {
-    if [ -f "$1" ] && jq -cs --argjson max_agent_age "$MAX_SUBAGENT_SECONDS" \
-        --argjson max_reservation_age "$MAX_RESERVATION_SECONDS" "$STATE_PROGRAM .[0] | current" "$1" 2>/dev/null; then
+    local state
+    if [ -f "$1" ] && state="$(jq -cs --argjson max_agent_age "$MAX_SUBAGENT_SECONDS" \
+        --argjson max_reservation_age "$MAX_RESERVATION_SECONDS" "$STATE_PROGRAM .[0] | current" "$1" 2>/dev/null)"; then
+        printf '%s\n' "$state"
         return 0
     fi
     echo '{"agents":{},"reservations":[],"announced":{}}'
@@ -331,9 +414,11 @@ with_lock() {
     return 75
 }
 
-# Prints the project's own instruction file for the harness; fails for harnesses without one.
 # The harness runs the hook from the project, so the repository root comes from the working
 # directory, or the directory itself outside a repository.
+project_root() { git rev-parse --show-toplevel 2>/dev/null || pwd -P; }
+
+# Prints the project's own instruction file for the harness; fails for harnesses without one.
 project_rules_file() {
     local harness="$1" root name names
     case "$harness" in
@@ -342,7 +427,7 @@ project_rules_file() {
         gemini) names="GEMINI.md" ;;
         *) return 1 ;;
     esac
-    root="$(git rev-parse --show-toplevel 2>/dev/null)" || root="$(pwd -P)"
+    root="$(project_root)"
     for name in $names; do
         if [ -f "$root/$name" ]; then
             echo "$root/$name"
@@ -364,22 +449,50 @@ project_rules_line() {
         --argjson max_characters "$MAX_TITLE_LIST_CHARACTERS" "$PROJECT_RULES_PROGRAM"
 }
 
-# The prompt carries the usage line, so the main agent has heard the current band; in band 4 it
-# also needs the waiter command, which names the session. Session files older than a week belong
-# to sessions long closed.
-remember_main_band() {
-    local session file
+# The prompt carries the usage line, so the main agent has heard the current band, and the full
+# reminder once; it starts a turn of the main agent, which may hear the rule sections again.
+# Succeeds when the session already had the full reminder. The caller holds the lock.
+mark_prompt() {
+    local file="$1" reminded
+    reminded="$(read_state "$file" | jq '.reminded == true')" || return 1
+    # shellcheck disable=SC2016  # jq program, not a shell expansion
+    write_state "$file" '.announced.main = $band | .usage_told = now | .reminded = true | .sections.main = []' \
+        --argjson band "$BAND" || return 1
+    [ "$reminded" = true ]
+}
+
+# Records the prompt of the session; succeeds when the session already had the full reminder.
+# Session files older than a week belong to sessions long closed.
+remember_prompt() {
+    local file status
+    file="$(session_file "$1")"
+    with_lock "$file" mark_prompt "$file"
+    status=$?
+    find "$STATE_DIR" -maxdepth 1 -name 'session-*' -mtime +7 -exec rm -rf {} + 2>/dev/null
+    return "$status"
+}
+
+full_reminder() {
+    cat "$SCRIPT_DIR/reminder.md"
+    project_rules_line "$1"
+}
+
+# Claude Code also fires the prompt event when a subagent hands back, so the full reminder goes out
+# once per session and later prompts point to the rule files. A prompt that cannot be recorded gets
+# the full reminder, so that it is never lost. In band 4 the waiter command names the session.
+claude_prompt_context() {
+    local session
     session="$(hook_field session_id)"
-    is_plain_id "$session" || return 0
-    if [ "$BAND" = 4 ]; then
+    if is_plain_id "$session" && remember_prompt "$session"; then
+        echo "Unlazier rules are active (summary given at the start of this session; rule files: $HARNESS_HOME/rules/unlazier-*.md). Re-read the relevant rule before acting on it."
+    else
+        full_reminder claude
+    fi
+    echo "$USAGE_LINE"
+    if is_plain_id "$session" && [ "$BAND" = 4 ]; then
         waiter_instruction "$session"
         echo
     fi
-    file="$(session_file "$session")"
-    # shellcheck disable=SC2016  # jq program, not a shell expansion
-    with_lock "$file" write_state "$file" '.announced.main = $band' --argjson band "$BAND" || true
-    find "$STATE_DIR" -maxdepth 1 -name 'session-*' -mtime +7 -exec rm -rf {} + 2>/dev/null
-    return 0
 }
 
 # Takes a place among the running subagents when fewer than the band 2 limit are taken; the caller
@@ -398,7 +511,14 @@ dispatch_reason() {
     load_usage "$harness"
     session="$(hook_field session_id)"
     case "$BAND" in
-        1) ;;
+        1)
+            # Band 1 allows every launch but still counts it, so that the tool event can tell a
+            # launch sent alone from several sent in one message.
+            if [ "$harness" = claude ] && is_plain_id "$session"; then
+                file="$(session_file "$session")"
+                with_lock "$file" write_state "$file" '.reservations += [now]' || true
+            fi
+            ;;
         2)
             # Without a session id or a usable state the running subagents cannot be counted, so the
             # call is allowed.
@@ -426,18 +546,112 @@ dispatch_reason() {
     esac
 }
 
-# Records the band told to an agent; fails when that agent already heard it. The caller holds the lock.
-record_band() {
-    local file="$1" key="$2" band="$3"
-    [ "$(read_state "$file" | jq -r --arg key "$key" '.announced[$key] // "none" | tostring')" != "$band" ] || return 1
-    # shellcheck disable=SC2016  # jq program, not a shell expansion
-    write_state "$file" '.announced[$key] = $band' --arg key "$key" --argjson band "$band"
+# Succeeds when the list of words separated by spaces holds the word.
+has_word() {
+    case " $2 " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
-# The usage line, after any tool call, when the band changed since the agent last heard it. A
-# subagent hears only band 4, its signal to wrap up; the gate enforces the other bands.
+# The facts of the tool call as JSON; a hook input they cannot be read from gives none.
+tool_call_facts() {
+    printf '%s' "$HOOK_INPUT" | jq -c --arg commit_pattern "$GIT_COMMIT_PATTERN" \
+        --argjson max_skill "$MAX_SKILL_NAME_CHARACTERS" "$TOOL_CALL_PROGRAM" 2>/dev/null || echo '{}'
+}
+
+# What the tool event owes the agent of the given key for the call of the given facts; reads the
+# session state on standard input.
+owed_by_tool() {
+    jq -r --arg key "$1" --argjson call "$2" --argjson band "$BAND" \
+        --argjson refresh "$USAGE_REFRESH_SECONDS" "$TOOL_OWED_PROGRAM"
+}
+
+# Prints what the tool event owes the agent and records it, so that the hooks of parallel tool calls
+# give each line once; fails when nothing is owed. The caller holds the lock.
+claim_owed() {
+    local file="$1" key="$2" facts="$3" owed
+    owed="$(read_state "$file" | owed_by_tool "$key" "$facts")" || return 1
+    [ -n "$owed" ] || return 1
+    write_state "$file" "$TOOL_RECORD_PROGRAM" --arg owed "$owed" --arg key "$key" --argjson band "$BAND" \
+        --argjson call "$facts" || return 1
+    echo "$owed"
+}
+
+# The bullet of a Markdown rule file that starts with the given text, with its nested lines.
+rule_bullet() {
+    awk -v anchor="$2" 'found && !/^[ \t]/ { exit }
+        index($0, anchor) == 1 { found = 1 }
+        found { print }' "$1" 2>/dev/null
+}
+
+# The "## " section of a Markdown file with the given title, numbered or not, up to the next "## "
+# or "---" line.
+markdown_section() {
+    awk -v title="$2" 'found && /^(## |---)/ { exit }
+        /^## / { heading = substr($0, 4); sub(/^[0-9]+\. /, "", heading); found = (heading == title) }
+        found { print }' "$1" 2>/dev/null
+}
+
+# The text of a rule section, read from the installed rule files so that the hook holds no copy of
+# it; nothing when the file or its anchor is missing.
+section_text() {
+    local parallelism="$HARNESS_HOME/rules/unlazier-parallelism.md"
+    case "$1" in
+        delegate) rule_bullet "$parallelism" '- **Delegate by Criteria**' ;;
+        stop) rule_bullet "$parallelism" '- **Usage Is Not a Reason to Stop**' ;;
+        commit) markdown_section "$SCRIPT_DIR/AGENTS.md" 'Commit Messages' ;;
+        *)
+            echo "inject.sh: unknown rule section '$1'" >&2
+            return 1
+            ;;
+    esac
+}
+
+# A rule section under its header, or nothing when its text is missing.
+rule_for_step() {
+    local text
+    text="$(section_text "$1")"
+    [ -n "$text" ] || return 0
+    echo "Unlazier rule for this step:"
+    printf '%s\n' "$text"
+}
+
+# The rule sections for the step come first. The main agent hears the usage line, with the waiter
+# command in band 4, and after a lone launch in band 1 a question about work beside it. A subagent
+# hears only band 4, its signal to wrap up; the gate enforces the other bands.
+print_owed() {
+    local key="$1" session="$2" owed="$3" name
+    for name in delegate commit; do
+        if has_word "$name" "$owed"; then
+            rule_for_step "$name"
+        fi
+    done
+    if [ "$key" != main ]; then
+        if has_word band "$owed" && [ "$BAND" = 4 ]; then
+            echo "$USAGE_TEXT. Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
+        fi
+        return 0
+    fi
+    if has_word usage "$owed"; then
+        echo "$USAGE_LINE"
+        if [ "$BAND" = 4 ]; then
+            waiter_instruction "$session"
+            echo
+        fi
+    fi
+    if has_word capacity "$owed"; then
+        echo "1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?"
+    fi
+    return 0
+}
+
+# The usage line after any tool call, when the band changed since the agent last heard it or, for
+# the main agent, when it last heard it USAGE_REFRESH_SECONDS ago; the capacity question after a
+# lone background launch in band 1; the rule sections that govern the step, once per turn. Records
+# the skill the call invoked.
 tool_context() {
-    local session agent key file
+    local session agent key file facts owed
     session="$(hook_field session_id)"
     agent="$(hook_field agent_id)"
     is_plain_id "$session" || return 0
@@ -448,20 +662,11 @@ tool_context() {
     fi
     file="$(session_file "$session")"
     load_usage claude
-    # An unchanged band, the common case, needs no lock.
-    if [ "$(read_state "$file" | jq -r --arg key "$key" '.announced[$key] // "none" | tostring')" = "$BAND" ]; then
-        return 0
-    fi
-    with_lock "$file" record_band "$file" "$key" "$BAND" || return 0
-    if [ "$key" = main ]; then
-        echo "$USAGE_LINE"
-        if [ "$BAND" = 4 ]; then
-            waiter_instruction "$session"
-        fi
-    elif [ "$BAND" = 4 ]; then
-        echo "$USAGE_TEXT. Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
-    fi
-    return 0
+    facts="$(tool_call_facts)"
+    # Nothing owed, the common case, needs no lock.
+    [ -n "$(read_state "$file" | owed_by_tool "$key" "$facts")" ] || return 0
+    owed="$(with_lock "$file" claim_owed "$file" "$key" "$facts")" || return 0
+    print_owed "$key" "$session" "$owed"
 }
 
 waiter_is_running() {
@@ -488,6 +693,41 @@ stop_blames_usage() {
         '(.last_assistant_message // "") | tostring | test($pattern; "i")' >/dev/null 2>&1
 }
 
+# Prints how many subagents are running, how many places the gate counts as taken, and whether the
+# stop rule section is still owed in this turn, then marks the running ones as held and the section
+# as given; fails when none of them is new since the last hold, so a session with nothing else to
+# do is not held again. The caller holds the lock.
+mark_waiting_stop() {
+    local file="$1" counts
+    counts="$(read_state "$file" | jq -r '.held as $held
+        | if any(.agents | keys[]; $held[.] != true)
+          then "\(.agents | length) \((.agents | length) + (.reservations | length)) \(.sections.main // [] | index("stop") == null)"
+          else "" end')" || return 1
+    [ -n "$counts" ] || return 1
+    write_state "$file" '.held = (.agents | map_values(true)) | .sections.main = ((.sections.main // []) - ["stop"] + ["stop"])' \
+        || return 1
+    echo "$counts"
+}
+
+# Why a turn that ends while subagents run must go on once, or nothing. In band 2 the message offers
+# a launch only while the gate would allow one, so it counts the places as reserve_subagent does.
+# The first hold of a turn adds the rule against ending it over usage.
+waiting_stop_reason() {
+    local file counts running taken stop_owed action
+    file="$(session_file "$1")"
+    counts="$(with_lock "$file" mark_waiting_stop "$file")" || return 0
+    read -r running taken stop_owed <<< "$counts"
+    if [ "$BAND" = 1 ] || { [ "$BAND" = 2 ] && [ "$taken" -lt "$BAND_2_SUBAGENT_LIMIT" ]; }; then
+        action="start or continue work that is independent of them"
+    else
+        action="continue, without starting a subagent, work in this session that is independent of them"
+    fi
+    echo "$USAGE_LINE $running subagent(s) still running. Before ending the turn, $action: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
+    if [ "$stop_owed" = true ]; then
+        section_text stop
+    fi
+}
+
 # Why the turn must go on, or nothing to let it end. A stop the hook already continued always ends,
 # so the hook never holds a turn twice for the same reason.
 stop_reason() {
@@ -504,12 +744,17 @@ stop_reason() {
                 echo "$USAGE_LINE $(waiter_instruction "$session")"
             fi
             ;;
-        2|3)
-            if stop_blames_usage; then
+        1|2|3)
+            if [ "$BAND" != 1 ] && stop_blames_usage; then
                 echo "$USAGE_LINE Usage is not a reason to end the turn in band $BAND: continue the remaining work. End the turn only when the task is done or needs a decision from the user."
+            else
+                waiting_stop_reason "$session"
             fi
             ;;
-        *) ;; # Band 1 never holds the turn.
+        *)
+            echo "inject.sh: unknown band '$BAND'" >&2
+            return 1
+            ;;
     esac
     return 0
 }
@@ -528,7 +773,8 @@ count_subagent() {
     if [ "$event" = agent-start ]; then
         with_lock "$file" write_state "$file" '.agents[$agent] = now | .reservations |= .[1:]' --arg agent "$agent"
     else
-        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent])' --arg agent "$agent"
+        with_lock "$file" write_state "$file" 'del(.agents[$agent], .announced[$agent], .held[$agent], .sections[$agent])' \
+            --arg agent "$agent"
     fi
     return 0
 }
@@ -563,6 +809,91 @@ wait_for_reset() {
     echo "The usage window reset at $(jq -rn --argjson epoch "$RESUME_AT" '$epoch | todate'). Resume the plan where it stopped; read the usage line before starting subagents."
 }
 
+# The first gate of the gates file ($gates_text, raw) that denies the tool call on standard input,
+# as "deny<TAB><message>"; "ignore<TAB><reason>" for a file that cannot be used as a whole; or
+# nothing. A malformed gate is skipped and an invalid pattern disables only its own gate, so a
+# mistake in the file never blocks a call. The message comes from the repository but reaches the
+# model as hook output, so it is cleaned and capped like the project rule titles. A glob becomes an
+# anchored regular expression: ** matches anything, * and ? anything but a slash, the rest is literal.
+# shellcheck disable=SC2016  # jq program, not a shell expansion
+GATES_PROGRAM='
+def control: . < 32 or (. >= 127 and . < 160);
+def bidirectional: (. >= 8234 and . <= 8238) or (. >= 8294 and . <= 8297);
+def message: explode | map(select(control or bidirectional | not))
+    | if length > $max_message then (.[:$max_message] | implode) + "..." else implode end;
+def escaped: explode | map([.] | implode | if test("[\\\\.^$|()\\[\\]{}+]") then "\\" + . else . end) | join("");
+# [\s\S] also matches a newline, as [^/] does.
+def glob_regex: "\\A" + (split("**") | map(split("*") | map(split("?") | map(escaped) | join("[^/]"))
+    | join("[^/]*")) | join("[\\s\\S]*")) + "\\z";
+# Code points 34 and 39 are the double and the single quote.
+def quote: . == 34 or . == 39;
+def unquoted: explode | until(length == 0 or (.[0] | quote | not); .[1:])
+    | until(length == 0 or (.[-1] | quote | not); .[:-1]) | implode;
+def optional($key; condition): (has($key) | not) or (.[$key] | condition);
+def well_formed: type == "object" and (.tool | type) == "string" and (.deny | type) == "string" and .deny != ""
+    and optional("command_matches"; type == "string") and optional("requires_skill"; type == "string")
+    and optional("paths"; type == "array" and all(.[]; type == "string"));
+def command_matches($command): optional("command_matches";
+    . as $pattern | $command != null and (try ($command | test($pattern)) catch false));
+def paths_match($candidates): optional("paths"; map(glob_regex) as $regexes
+    | any($candidates[]; . as $candidate | any($regexes[]; . as $regex | $candidate | test($regex))));
+def satisfied($skills): has("requires_skill")
+    and (.requires_skill as $skill | any($skills[]; . == $skill or endswith(":" + $skill)));
+($gates_text | try {content: fromjson} catch null) as $parsed
+| if $parsed == null then "ignore\tit is not valid JSON"
+  elif ($parsed.content | type) != "object" or ($parsed.content.gates | type) != "array" then
+    "ignore\tit is not a JSON object with a gates array"
+  else
+    (.tool_input | if type == "object" then . else {} end) as $input
+    | (if ($input.command | type) == "string" then $input.command else null end) as $command
+    # Paths are the file arguments of file tools and every word of a command, quotes removed.
+    | ([$input.file_path, $input.notebook_path | strings]
+        + [$command // empty | splits("\\s+") | unquoted]
+        | map(ltrimstr($root + "/") | ltrimstr("./") | select(. != ""))) as $candidates
+    | ($state.skills | if type == "object" then keys else [] end) as $skills
+    | .tool_name as $tool
+    | first($parsed.content.gates[:$max_gates][] | select(well_formed and .tool == $tool
+        and command_matches($command) and paths_match($candidates) and (satisfied($skills) | not)))
+    | "deny\t\(.deny | message)"
+  end
+'
+
+# Reports a gates file that exists but cannot be used, and lets the call through: a broken file
+# must not stop every tool call of the project.
+ignore_gates() { echo "inject.sh: ignoring $GATES_FILE: $1" >&2; }
+
+# Why a gate of the project's gates file denies the tool call, or nothing. This hook runs before
+# every tool call of every project, so a project without the file is left before jq starts. Skills
+# invoked in the session satisfy the gates that require them; without a session, none counts.
+gate_reason() {
+    local root file session state='{}' verdict text
+    root="$(project_root)"
+    file="$root/$GATES_FILE"
+    [ -f "$file" ] || return 0
+    if [ ! -r "$file" ]; then
+        ignore_gates "it cannot be read"
+        return 0
+    fi
+    if [ "$(wc -c < "$file" | tr -d ' ')" -gt "$MAX_GATES_BYTES" ]; then
+        ignore_gates "it is larger than $MAX_GATES_BYTES bytes"
+        return 0
+    fi
+    session="$(hook_field session_id)"
+    if is_plain_id "$session"; then
+        state="$(read_state "$(session_file "$session")")"
+    fi
+    IFS=$'\t' read -r verdict text <<< "$(printf '%s' "$HOOK_INPUT" | jq -r --rawfile gates_text "$file" \
+        --argjson state "$state" --arg root "$root" --argjson max_gates "$MAX_GATES" \
+        --argjson max_message "$MAX_GATE_MESSAGE_CHARACTERS" "$GATES_PROGRAM" 2>/dev/null)"
+    case "$verdict" in
+        deny) echo "Project gate ($GATES_FILE): $text" ;;
+        ignore) ignore_gates "$text" ;;
+        # No gate denies the call, or jq failed, which must not block it either.
+        *) ;;
+    esac
+    return 0
+}
+
 require_harness() {
     local event="$1" harness="$2"
     shift 2
@@ -577,12 +908,12 @@ build_context() {
     local harness="$1" event="$2"
     case "$event" in
         prompt)
-            cat "$SCRIPT_DIR/reminder.md"
-            project_rules_line "$harness"
             load_usage "$harness"
-            echo "$USAGE_LINE"
             if [ "$harness" = claude ]; then
-                remember_main_band
+                claude_prompt_context
+            else
+                full_reminder "$harness"
+                echo "$USAGE_LINE"
             fi
             ;;
         compact)
@@ -605,6 +936,10 @@ build_context() {
         dispatch)
             require_harness "$event" "$harness" claude codex || return 1
             dispatch_reason "$harness"
+            ;;
+        gate)
+            require_harness "$event" "$harness" claude || return 1
+            gate_reason
             ;;
         tool)
             require_harness "$event" "$harness" claude || return 1
@@ -638,7 +973,7 @@ emit() {
                             '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $context}}'
                     fi
                     ;;
-                dispatch)
+                dispatch|gate)
                     # No output lets the call through; a deny decision blocks it and tells the model why.
                     if [ -n "$context" ]; then
                         jq -n --arg reason "$context" '{hookSpecificOutput: {hookEventName: "PreToolUse",
@@ -690,7 +1025,7 @@ main() {
         exit $?
     fi
     if [ "$#" -ne 2 ] || [ "$2" = wait ]; then
-        echo "Usage: inject.sh <harness> <prompt|compact|subagent|dispatch|tool|stop|agent-start|agent-stop>" >&2
+        echo "Usage: inject.sh <harness> <prompt|compact|subagent|dispatch|gate|tool|stop|agent-start|agent-stop>" >&2
         echo "       inject.sh claude wait <session id>" >&2
         exit 2
     fi
