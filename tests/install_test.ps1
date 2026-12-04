@@ -1509,6 +1509,70 @@ function Test-WaitingStopCountsAsTheGate {
     }
 }
 
+# The Stop hook input of session s1 while the given background tasks run (an array, or any value to
+# test a damaged field).
+function Get-TaskStopInput {
+    param([string]$TestHome, $Tasks, [bool]$IsActive = $false, [string]$TranscriptPath = '')
+    if ($TranscriptPath -eq '') {
+        $TranscriptPath = Join-TestPath $TestHome '.claude/projects/-project/s1.jsonl'
+    }
+    return ConvertTo-Json -Compress -Depth 5 -InputObject ([pscustomobject]@{ session_id = 's1'; transcript_path = $TranscriptPath
+        stop_hook_active = $IsActive; last_assistant_message = 'Waiting.'; background_tasks = $Tasks })
+}
+
+# One background task as Claude Code lists it, a running subagent unless told otherwise.
+function New-BackgroundTask {
+    param([string]$Id, [string]$Type = 'subagent', [string]$Status = 'running')
+    return [pscustomobject]@{ id = $Id; type = $Type; status = $Status; description = 'work'; agent_type = 'general-purpose' }
+}
+
+function Get-AgentIds {
+    param([string]$TestHome)
+    return @((Read-TestJson (Get-SessionStatePath $TestHome)).agents.PSObject.Properties | ForEach-Object { $_.Name }) -join ','
+}
+
+function Test-StopForgetsSubagentsThatEndedUnseen {
+    Write-Host 'the stop hook forgets subagents that ended without reporting it'
+    $testHome = New-TestHome
+    [void](Invoke-Installer $testHome @('-Harness', 'claude'))
+
+    Write-ClaudeUsage $testHome 80 10
+    Start-TestAgent $testHome 'a1'
+    Start-TestAgent $testHome 'a2'
+    [void](Invoke-ClaudeHook $testHome 'tool' '{"session_id":"s1","agent_id":"a1","agent_type":"Explore"}')
+    Assert-That 'two subagents that never reported their end fill band 2' { Test-DispatchDenied $testHome 't1' }
+    Assert-That 'a stop with no background task lets the turn end' { Test-NoOutput (Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @())) }
+    Assert-That 'a stop with no background task forgets them' { (Get-AgentIds $testHome) -eq '' }
+    Assert-That 'a forgotten subagent leaves no band record' {
+        $null -eq (Read-TestJson (Get-SessionStatePath $testHome)).announced.PSObject.Properties['a1']
+    }
+    Assert-That 'the gate allows again once they are forgotten' { Test-DispatchAllowed $testHome 't2' }
+
+    Start-TestAgent $testHome 'a3'
+    Start-TestAgent $testHome 'a4'
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @((New-BackgroundTask 'a4'))))
+    Assert-That 'a subagent still in the background tasks stays counted' { (Get-AgentIds $testHome) -eq 'a4' }
+    Start-TestAgent $testHome 'a5'
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @((New-BackgroundTask 'a4'), (New-BackgroundTask 'a5' 'subagent' 'completed'))))
+    Assert-That 'a subagent listed as completed is forgotten' { (Get-AgentIds $testHome) -eq 'a4' }
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @((New-BackgroundTask 'a4' 'shell'))))
+    Assert-That 'a task of another type does not keep a subagent' { (Get-AgentIds $testHome) -eq '' }
+
+    Start-TestAgent $testHome 'a6'
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-StopInput $false 'Waiting.' (Join-TestPath $testHome '.claude/projects/-project/s1.jsonl')))
+    Assert-That 'a stop without the list keeps the count' { (Get-AgentIds $testHome) -eq 'a6' }
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome 'damaged'))
+    Assert-That 'a list that is not an array keeps the count' { (Get-AgentIds $testHome) -eq 'a6' }
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @() $false (Join-TestPath $testHome '.devin/transcripts/s1.jsonl')))
+    Assert-That "another tool's stop keeps the count" { (Get-AgentIds $testHome) -eq 'a6' }
+    [void](Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @() $true))
+    Assert-That 'a stop already continued by the hook still forgets them' { (Get-AgentIds $testHome) -eq '' }
+
+    Write-ClaudeUsage $testHome 40 10
+    Start-TestAgent $testHome 'b1'
+    Assert-That 'a forgotten subagent no longer holds the turn in band 1' { Test-NoOutput (Invoke-ClaudeHook $testHome 'stop' (Get-TaskStopInput $testHome @())) }
+}
+
 # Rewrites one field of the session state of s1.
 function Set-TestStateField {
     param([string]$TestHome, [string]$Name, $Value)
@@ -2355,6 +2419,7 @@ try {
     Test-StopHook
     Test-StopHookHoldsWaitingStop
     Test-WaitingStopCountsAsTheGate
+    Test-StopForgetsSubagentsThatEndedUnseen
     Test-ToolHookRefreshesTheUsageLine
     Test-PromptGivesTheFullReminderOnce
     Test-ToolHookAsksForWorkBesideALoneLaunch

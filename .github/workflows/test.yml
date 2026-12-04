@@ -23,6 +23,8 @@ jobs:
               run: bash tests/install_test.sh
             - name: Run release asset tests
               run: bash tests/release_assets_test.sh
+            - name: Run parallelism measurement tests
+              run: bash tests/measure_parallelism_test.sh
 
     windows:
         runs-on: windows-latest
@@ -40,4 +42,4 @@ jobs:
         steps:
             - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
             - name: Run shellcheck
-              run: shellcheck install.sh uninstall.sh hooks/inject.sh hooks/alert.sh statusline/claude-statusline.sh tests/install_test.sh scripts/build-release-assets.sh tests/release_assets_test.sh
+              run: shellcheck install.sh uninstall.sh hooks/inject.sh hooks/alert.sh statusline/claude-statusline.sh tests/install_test.sh scripts/build-release-assets.sh tests/release_assets_test.sh scripts/measure-parallelism.sh tests/measure_parallelism_test.sh

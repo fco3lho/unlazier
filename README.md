@@ -187,7 +187,7 @@ Helper agents started in an earlier band keep running until they finish. Without
 - A hook on helper agents blocks the ones the band does not allow, counting the ones still running.
 - A hook after every tool call, in the assistant and in its helper agents, adds the usage line when the band changes, or when the last one is 10 minutes old or more, and tells helper agents to wrap up in band 4. On most tool calls it prints nothing and costs no tokens.
 - In band 1, the same hook adds one line after the assistant launches a helper agent in the background and that leaves exactly one running. The line asks whether there is independent work for another helper agent, or for the session itself, while that one runs. It never blocks.
-- A hook at the end of the turn keeps band 4 from ending without the waiter, and holds the turn once when the assistant tries to end it over usage in bands 2 and 3. In bands 1 to 3, it also holds the turn once when helper agents are still running, so the assistant looks for independent work before waiting, and its message then carries the rule "Usage Is Not a Reason to Stop"; the same helper agents never hold it twice.
+- A hook at the end of the turn keeps band 4 from ending without the waiter, and holds the turn once when the assistant tries to end it over usage in bands 2 and 3. In bands 1 to 3, it also holds the turn once when helper agents are still running, so the assistant looks for independent work before waiting, and its message then carries the rule "Usage Is Not a Reason to Stop"; the same helper agents never hold it twice. It also forgets the helper agents that Claude Code no longer lists as running, such as one stopped by an API error, which never reports its end.
 
 In Codex CLI, the hook on helper agents blocks them in bands 3 and 4.
 
@@ -386,14 +386,15 @@ Repository layout:
 | `statusline/` | Claude Code status line that saves usage for the reminder. |
 | `plugins/` | OpenCode and Amp plugins, which call the same hook script. |
 | `install.sh`, `install.ps1` | Installers; each tool is an adapter in one table. `uninstall.*` call them in uninstall mode. |
-| `scripts/` | `build-release-assets.sh` pins the installers and uninstallers to a release tag and writes `SHA256SUMS`; `.github/workflows/release.yml` runs it and uploads the result when a release is published. |
-| `tests/` | Installer, hook, and release asset tests; `tests/fixtures/v1/` holds version 1 files for the upgrade tests. |
+| `scripts/` | `build-release-assets.sh` pins the installers and uninstallers to a release tag and writes `SHA256SUMS`; `.github/workflows/release.yml` runs it and uploads the result when a release is published. `measure-parallelism.sh --since <date> [--until <date>]` totals, from the Claude Code transcripts, the work the assistant ran in band 1 and how much of it ran in parallel; run it for the periods before and after a change to compare them. |
+| `tests/` | Installer, hook, release asset, and measurement tests; `tests/fixtures/v1/` holds version 1 files for the upgrade tests. |
 
 Run the tests:
 
 ```bash
 bash tests/install_test.sh        # Linux and macOS, needs jq
 bash tests/release_assets_test.sh # Linux and macOS
+bash tests/measure_parallelism_test.sh # Linux and macOS, needs jq
 ```
 
 ```powershell

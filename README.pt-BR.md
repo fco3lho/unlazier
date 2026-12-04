@@ -189,7 +189,7 @@ Agentes auxiliares iniciados numa faixa anterior continuam rodando até terminar
 - Um hook nos agentes auxiliares bloqueia os que a faixa não permite, contando os que ainda estão rodando.
 - Um hook após cada chamada de ferramenta, no assistente e nos agentes auxiliares dele, acrescenta a linha de uso quando a faixa muda, ou quando a última tem 10 minutos ou mais, e, na faixa 4, diz aos agentes auxiliares para encerrar. Na maioria das chamadas de ferramenta, ele não imprime nada e não gasta tokens.
 - Na faixa 1, o mesmo hook acrescenta uma linha depois que o assistente inicia um agente auxiliar em segundo plano e isso deixa exatamente um rodando. A linha pergunta se há trabalho independente para outro agente auxiliar, ou para a própria sessão, enquanto aquele roda. Ela nunca bloqueia.
-- Um hook no fim do turno impede que a faixa 4 termine sem o processo de espera e segura o turno uma vez quando o assistente tenta encerrá-lo por causa do uso nas faixas 2 e 3. Nas faixas 1 a 3, também segura o turno uma vez quando ainda há agentes auxiliares rodando, para o assistente procurar trabalho independente antes de esperar, e a mensagem dele então traz a regra "Usage Is Not a Reason to Stop" (o uso não é motivo para parar); os mesmos agentes auxiliares nunca o seguram duas vezes.
+- Um hook no fim do turno impede que a faixa 4 termine sem o processo de espera e segura o turno uma vez quando o assistente tenta encerrá-lo por causa do uso nas faixas 2 e 3. Nas faixas 1 a 3, também segura o turno uma vez quando ainda há agentes auxiliares rodando, para o assistente procurar trabalho independente antes de esperar, e a mensagem dele então traz a regra "Usage Is Not a Reason to Stop" (o uso não é motivo para parar); os mesmos agentes auxiliares nunca o seguram duas vezes. Ele também esquece os agentes auxiliares que o Claude Code não lista mais como em execução, como um interrompido por um erro de API, que nunca avisa que terminou.
 
 No Codex CLI, o hook nos agentes auxiliares os bloqueia nas faixas 3 e 4.
 
@@ -388,14 +388,15 @@ Organização do repositório:
 | `statusline/` | Status line do Claude Code que salva o uso para o lembrete. |
 | `plugins/` | Plugins do OpenCode e do Amp, que chamam o mesmo script de hook. |
 | `install.sh`, `install.ps1` | Instaladores; cada ferramenta é um adaptador numa mesma tabela. Os `uninstall.*` chamam os instaladores no modo de desinstalação. |
-| `scripts/` | O `build-release-assets.sh` fixa os instaladores e desinstaladores na tag de uma versão e gera o `SHA256SUMS`; o `.github/workflows/release.yml` roda esse script e envia o resultado quando uma versão é publicada. |
-| `tests/` | Testes do instalador, do hook e dos arquivos de cada versão; `tests/fixtures/v1/` guarda arquivos da versão 1 para os testes de atualização. |
+| `scripts/` | O `build-release-assets.sh` fixa os instaladores e desinstaladores na tag de uma versão e gera o `SHA256SUMS`; o `.github/workflows/release.yml` roda esse script e envia o resultado quando uma versão é publicada. O `measure-parallelism.sh --since <data> [--until <data>]` soma, a partir dos transcripts do Claude Code, o trabalho que o assistente fez na faixa 1 e quanto dele rodou em paralelo; rode-o para o período antes e depois de uma mudança para comparar os dois. |
+| `tests/` | Testes do instalador, do hook, dos arquivos de cada versão e da medição; `tests/fixtures/v1/` guarda arquivos da versão 1 para os testes de atualização. |
 
 Para rodar os testes:
 
 ```bash
 bash tests/install_test.sh        # Linux and macOS, needs jq
 bash tests/release_assets_test.sh # Linux and macOS
+bash tests/measure_parallelism_test.sh # Linux and macOS, needs jq
 ```
 
 ```powershell

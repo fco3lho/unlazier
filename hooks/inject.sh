@@ -25,7 +25,8 @@
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
 #                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
-#                adds the rule against ending it over usage.
+#                adds the rule against ending it over usage. It first forgets the subagents that
+#                Claude Code no longer lists as running background tasks.
 #   agent-start, agent-stop
 #                (Claude Code) keep the count of running subagents that the gate reads in band 2.
 #   wait         (Claude Code) started by the agent in the background in band 4: sleeps once until
@@ -728,15 +729,39 @@ waiting_stop_reason() {
     fi
 }
 
+# The ids of the subagents Claude Code lists as running background tasks when the main agent ends
+# its turn, as a JSON array; nothing when the hook input has no such list, as with older versions.
+# shellcheck disable=SC2016  # jq program, not a shell expansion
+RUNNING_SUBAGENTS_PROGRAM='
+if (.background_tasks | type) == "array" then
+    [.background_tasks[] | objects | select(.type == "subagent"
+        and ((.status // "") | IN("completed", "failed", "killed", "stopped") | not)) | .id | strings]
+else empty end
+'
+
+# When the main agent ends its turn, each of its subagents has either ended or gone to the
+# background, where Claude Code lists it. A subagent stopped by an API error never reports its end
+# and would stay counted for MAX_SUBAGENT_SECONDS, holding turns and filling band 2, so the ones
+# missing from the list are forgotten. Without the list the count stays as it is.
+forget_ended_subagents() {
+    local file="$1" running
+    running="$(printf '%s' "$HOOK_INPUT" | jq -c "$RUNNING_SUBAGENTS_PROGRAM" 2>/dev/null)"
+    [ -n "$running" ] || return 0
+    # shellcheck disable=SC2016  # jq program, not a shell expansion
+    with_lock "$file" write_state "$file" 'reduce (.agents | keys - $running)[] as $agent (.;
+        del(.agents[$agent], .announced[$agent], .held[$agent], .sections[$agent]))' --argjson running "$running" || true
+}
+
 # Why the turn must go on, or nothing to let it end. A stop the hook already continued always ends,
-# so the hook never holds a turn twice for the same reason.
+# so the hook never holds a turn twice for the same reason; it still forgets the ended subagents.
 stop_reason() {
     local session
-    [ "$(hook_field stop_hook_active)" = true ] && return 0
     session="$(hook_field session_id)"
     if ! is_plain_id "$session" || ! is_claude_code_session; then
         return 0
     fi
+    forget_ended_subagents "$(session_file "$session")"
+    [ "$(hook_field stop_hook_active)" = true ] && return 0
     load_usage claude
     case "$BAND" in
         4)
