@@ -2,7 +2,9 @@
 # Unlazier context hook for Linux and macOS.
 #
 # Usage: inject.sh <harness> <event>, or inject.sh claude wait <session id>
-#   prompt       prints the short reminder and the usage line; runs on every user prompt.
+#   prompt       prints the short reminder, the project rules line, and the usage line; runs on every
+#                user prompt. Claude Code, which also runs it when a subagent hands back, gets the
+#                reminder once per session and a pointer to the rule files on later prompts.
 #   compact      prints the core principles (except in Claude Code, which reloads them itself), the
 #                reminder, and the usage line; runs after context compaction, when the original
 #                instructions may have been summarized away.
@@ -171,8 +173,8 @@ end
 # The session state with expired entries dropped: {agents: {<agent id>: <start epoch>},
 # reservations: [<epoch of an allowed launch not started yet>], announced: {<"main" or agent id>:
 # <band last told>}, held: {<agent id>: true once a stop was held while it ran}, usage_told: <epoch
-# the main agent last heard the usage line, 0 for never>, waiter: {pid, until}}. Anything damaged
-# starts over empty.
+# the main agent last heard the usage line, 0 for never>, reminded: <true once the session had the
+# full reminder>, waiter: {pid, until}}. Anything damaged starts over empty.
 # shellcheck disable=SC2016
 STATE_PROGRAM='
 def current: (if type == "object" then . else {} end)
@@ -405,22 +407,48 @@ project_rules_line() {
         --argjson max_characters "$MAX_TITLE_LIST_CHARACTERS" "$PROJECT_RULES_PROGRAM"
 }
 
-# The prompt carries the usage line, so the main agent has heard the current band; in band 4 it
-# also needs the waiter command, which names the session. Session files older than a week belong
-# to sessions long closed.
-remember_main_band() {
-    local session file
+# The prompt carries the usage line, so the main agent has heard the current band, and the full
+# reminder once. Succeeds when the session already had the full reminder. The caller holds the lock.
+mark_prompt() {
+    local file="$1" reminded
+    reminded="$(read_state "$file" | jq '.reminded == true')" || return 1
+    # shellcheck disable=SC2016  # jq program, not a shell expansion
+    write_state "$file" '.announced.main = $band | .usage_told = now | .reminded = true' --argjson band "$BAND" || return 1
+    [ "$reminded" = true ]
+}
+
+# Records the prompt of the session; succeeds when the session already had the full reminder.
+# Session files older than a week belong to sessions long closed.
+remember_prompt() {
+    local file status
+    file="$(session_file "$1")"
+    with_lock "$file" mark_prompt "$file"
+    status=$?
+    find "$STATE_DIR" -maxdepth 1 -name 'session-*' -mtime +7 -exec rm -rf {} + 2>/dev/null
+    return "$status"
+}
+
+full_reminder() {
+    cat "$SCRIPT_DIR/reminder.md"
+    project_rules_line "$1"
+}
+
+# Claude Code also fires the prompt event when a subagent hands back, so the full reminder goes out
+# once per session and later prompts point to the rule files. A prompt that cannot be recorded gets
+# the full reminder, so that it is never lost. In band 4 the waiter command names the session.
+claude_prompt_context() {
+    local session
     session="$(hook_field session_id)"
-    is_plain_id "$session" || return 0
-    if [ "$BAND" = 4 ]; then
+    if is_plain_id "$session" && remember_prompt "$session"; then
+        echo "Unlazier rules are active (summary given at the start of this session; rule files: $HARNESS_HOME/rules/unlazier-*.md). Re-read the relevant rule before acting on it."
+    else
+        full_reminder claude
+    fi
+    echo "$USAGE_LINE"
+    if is_plain_id "$session" && [ "$BAND" = 4 ]; then
         waiter_instruction "$session"
         echo
     fi
-    file="$(session_file "$session")"
-    # shellcheck disable=SC2016  # jq program, not a shell expansion
-    with_lock "$file" write_state "$file" '.announced.main = $band | .usage_told = now' --argjson band "$BAND" || true
-    find "$STATE_DIR" -maxdepth 1 -name 'session-*' -mtime +7 -exec rm -rf {} + 2>/dev/null
-    return 0
 }
 
 # Takes a place among the running subagents when fewer than the band 2 limit are taken; the caller
@@ -761,12 +789,12 @@ build_context() {
     local harness="$1" event="$2"
     case "$event" in
         prompt)
-            cat "$SCRIPT_DIR/reminder.md"
-            project_rules_line "$harness"
             load_usage "$harness"
-            echo "$USAGE_LINE"
             if [ "$harness" = claude ]; then
-                remember_main_band
+                claude_prompt_context
+            else
+                full_reminder "$harness"
+                echo "$USAGE_LINE"
             fi
             ;;
         compact)

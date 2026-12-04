@@ -1181,6 +1181,51 @@ test_tool_hook_refreshes_the_usage_line() {
     check "a band change restarts the ten minutes" json_has <(session_state "$home") '(now - .usage_told) < 60'
 }
 
+first_line() { "$@" | head -n 1; }
+
+test_prompt_gives_the_full_reminder_once() {
+    local home reminder pointer band_1_line output
+    echo "Claude Code gets the full reminder once per session and a pointer after that"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    reminder="Unlazier rules are active for this session."
+    pointer="Unlazier rules are active (summary given at the start of this session; rule files: $home/.claude/rules/unlazier-*.md). Re-read the relevant rule before acting on it."
+    band_1_line="Usage: 5h 50% | weekly 10% (source: Claude Code status line, 0 min old). Band 1: maximum parallelism."
+
+    write_claude_usage "$home" 50 10
+    check "the first prompt of a session gives the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}')" = "$reminder"
+    check "the session records the full reminder" json_has <(session_state "$home") '.reminded == true'
+    check "a later prompt gives the pointer and the usage line" \
+        test "$(claude_hook "$home" prompt '{"session_id":"s1"}')" = "$pointer"$'\n'"$band_1_line"
+    check "another session gets the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s2"}')" = "$reminder"
+    check "a prompt without a session id gets the full reminder" \
+        test "$(first_line claude_inject "$home" prompt </dev/null)" = "$reminder"
+    check "compaction still gives the full reminder" \
+        test "$(first_line claude_hook "$home" compact '{"session_id":"s1"}')" = "$reminder"
+
+    write_claude_usage "$home" 96 10
+    output="$(claude_hook "$home" prompt '{"session_id":"s1"}')"
+    check "a later prompt in band 4 starts with the pointer" test "$(head -n 1 <<< "$output")" = "$pointer"
+    check "a later prompt in band 4 ends with the waiter command" \
+        grep -qF "inject.sh\" claude wait s1" < <(tail -n 1 <<< "$output")
+
+    write_claude_usage "$home" 50 10
+    chmod a-w "$home/.claude/unlazier/state"
+    check "a session that cannot be recorded gets the full reminder" \
+        test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}' 2>/dev/null)" = "$reminder"
+    check "a new session that cannot be recorded gets it on every prompt" test "$(for _ in 1 2; do
+        first_line claude_hook "$home" prompt '{"session_id":"s3"}' 2>/dev/null; done | grep -cxF "$reminder")" = 2
+    chmod u+w "$home/.claude/unlazier/state"
+    # Root reads any file, so the scenario cannot be built.
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$home/.claude/unlazier/state/session-s1.json"
+        check "a session state that cannot be read gives the full reminder" \
+            test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}' 2>/dev/null)" = "$reminder"
+    fi
+}
+
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
 install_fake_sleep() {
     local folder="$1"
@@ -1645,6 +1690,7 @@ main() {
     test_stop_hook_holds_a_waiting_stop
     test_waiting_stop_counts_as_the_gate
     test_tool_hook_refreshes_the_usage_line
+    test_prompt_gives_the_full_reminder_once
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
