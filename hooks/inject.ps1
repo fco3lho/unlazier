@@ -1,22 +1,30 @@
 # Unlazier context hook for Windows.
 #
 # Usage: inject.ps1 <harness> <event>, or inject.ps1 claude wait <session id>
-#   prompt       prints the short reminder and the usage line; runs on every user prompt.
+#   prompt       prints the short reminder, the project rules line, and the usage line; runs on every
+#                user prompt. Claude Code, which also runs it when a subagent hands back, gets the
+#                reminder once per session and a pointer to the rule files on later prompts.
 #   compact      prints the core principles (except in Claude Code, which reloads them itself), the
 #                reminder, and the usage line; runs after context compaction, when the original
 #                instructions may have been summarized away.
 #   subagent     (Codex) prints only the usage line as PostToolUse context after each subagent call.
 #   dispatch     (Claude Code, Codex) denies a subagent call that the usage band does not allow and
-#                prints nothing otherwise.
-#   gate         (Claude Code) runs before every tool call, in the main agent and in subagents;
+#                prints nothing otherwise; in Claude Code it counts each allowed call until its
+#                subagent starts.
+#   gate        (Claude Code) runs before every tool call, in the main agent and in subagents;
 #                denies a call that a gate of the project's .unlazier/gates.json matches and
 #                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
-#                the usage line when the band changed since that agent last heard it, and tells
-#                subagents to wrap up in band 4.
+#                the usage line when the band changed since that agent last heard it, or to the main
+#                agent when it last heard it $UsageRefreshSeconds ago, asks the main agent for work
+#                beside a lone background subagent in band 1, and tells subagents to wrap up in
+#                band 4. Once per turn it gives the rule that governs the step: delegation after
+#                the main agent's first Agent call, commit messages after a git commit. It also
+#                records in the session state the skills that agents invoke.
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
-#                it ends the turn in bands 1 to 3 while subagents run.
+#                it ends the turn in bands 1 to 3 while subagents run; the first such hold of a turn
+#                adds the rule against ending it over usage.
 #   agent-start, agent-stop
 #                (Claude Code) keep the count of running subagents that the gate reads in band 2.
 #   wait         (Claude Code) started by the agent in the background in band 4: sleeps once until
@@ -65,6 +73,14 @@ $StateDirectory = [System.IO.Path]::Combine($ScriptDirectory, 'state')
 # start (the user can refuse its permission), so their places in the count expire.
 $MaxSubagentSeconds = 18000
 $MaxReservationSeconds = 120
+# The main agent hears the usage line again after this long in the same band, so that a long turn
+# sees the percentages move.
+$UsageRefreshSeconds = 600
+# A command that runs git commit: "git", any "-C <dir>" or "-c <key>=<value>" options, then the word
+# "commit", at the start of the command or of a line, or after &&, ; or |. A rare false positive
+# costs only one rule section.
+$GitCommitPattern = '(^|&&|;|\||\n)\s*git(\s+-[Cc]\s+\S+)*\s+commit(\s|$)'
+$MaxSkillNameCharacters = 128
 $MaxSessionFileDays = 7
 # As long as inject.sh tries for its lock before it gives up.
 $LockTimeoutMilliseconds = 5000
@@ -528,8 +544,11 @@ function Read-StateDocument {
 
 # The session state with expired entries dropped: Agents (agent id -> start epoch), Reservations
 # (epochs of allowed launches not started yet), Announced ("main" or agent id -> band last told),
-# Held (agent id -> $true once a stop was held while it ran), and Waiter ({pid, until} or $null).
-# Anything damaged starts over empty. The caller holds the lock.
+# Held (agent id -> $true once a stop was held while it ran), UsageTold (epoch the main agent last
+# heard the usage line, 0 for never), Reminded ($true once the session had the full reminder),
+# Sections ("main" or agent id -> names of the rule sections given in the current turn), Skills
+# (name of a skill an agent invoked -> $true), and Waiter ({pid, until} or $null). Anything damaged
+# starts over empty. The caller holds the lock.
 function Read-SessionState {
     param([string]$Path)
     $now = Get-UnixTimeNow
@@ -546,20 +565,49 @@ function Read-SessionState {
     Get-ObjectProperties (Get-JsonProperty $document 'announced') | ForEach-Object { $announced[$_.Name] = $_.Value }
     $held = [ordered]@{}
     Get-ObjectProperties (Get-JsonProperty $document 'held') | ForEach-Object { $held[$_.Name] = $_.Value }
+    $usageTold = Get-JsonProperty $document 'usage_told'
+    if (-not (Test-Number $usageTold)) {
+        $usageTold = 0
+    }
+    $reminded = Get-JsonProperty $document 'reminded'
+    $sections = [ordered]@{}
+    Get-ObjectProperties (Get-JsonProperty $document 'sections') | ForEach-Object {
+        $names = @()
+        if ($_.Value -is [array]) {
+            $names = $_.Value
+        }
+        $sections[$_.Name] = [object[]]$names
+    }
+    $skills = [ordered]@{}
+    Get-ObjectProperties (Get-JsonProperty $document 'skills') | ForEach-Object { $skills[$_.Name] = $_.Value }
     return @{
         Held = $held
         Agents = $agents
         Reservations = [object[]]@($reservations | Where-Object { (Test-Number $_) -and $_ -gt $now - $MaxReservationSeconds })
         Announced = $announced
+        UsageTold = $usageTold
+        Reminded = $reminded -is [bool] -and $reminded
+        Sections = $sections
+        Skills = $skills
         Waiter = Get-JsonProperty $document 'waiter'
     }
+}
+
+# The names given to the agent of the key in the current turn, or none.
+function Get-GivenSections {
+    param($State, [string]$Key)
+    if ($null -eq $State.Sections[$Key]) {
+        return , [object[]]@()
+    }
+    return , [object[]]$State.Sections[$Key]
 }
 
 # Writes the state as inject.sh does, compact JSON on one line. The new file replaces the old one in
 # a single step, so a hook killed while writing leaves the old state whole. The caller holds the lock.
 function Write-SessionState {
     param([string]$Path, $State)
-    $document = [ordered]@{ agents = $State.Agents; reservations = $State.Reservations; announced = $State.Announced; held = $State.Held }
+    $document = [ordered]@{ agents = $State.Agents; reservations = $State.Reservations; announced = $State.Announced; held = $State.Held
+        usage_told = $State.UsageTold; reminded = $State.Reminded; sections = $State.Sections; skills = $State.Skills }
     if ($null -ne $State.Waiter) {
         $document['waiter'] = $State.Waiter
     }
@@ -737,20 +785,58 @@ function Remove-OldSessionFiles {
         Remove-Item -Recurse -Force
 }
 
-# The prompt carries the usage line, so the main agent has heard the current band. Session files
-# older than a week belong to sessions long closed. Neither step may fail the prompt.
-function Save-MainBand {
+# The prompt carries the usage line, so the main agent has heard the current band, and the full
+# reminder once; it starts a turn of the main agent, which may hear the rule sections again.
+# Returns $true when the session already had the full reminder, and $false when the prompt cannot be
+# recorded, so that the reminder is never lost. Session files older than a week belong to sessions
+# long closed. Neither step may fail the prompt.
+function Save-Prompt {
     param([string]$Session, [int]$Band)
+    $prompt = @{ WasReminded = $false }
     try {
-        Edit-SessionState (Get-SessionFile $Session) { param($state) $state.Announced['main'] = $Band }
+        Edit-SessionState (Get-SessionFile $Session) {
+            param($state)
+            $prompt.WasReminded = $state.Reminded
+            $state.Announced['main'] = $Band
+            $state.UsageTold = Get-UnixTimeNow
+            $state.Reminded = $true
+            $state.Sections['main'] = [object[]]@()
+        }
     } catch {
-        Write-HookError "the band of the main agent was not recorded: $($_.Exception.Message)"
+        Write-HookError "the prompt was not recorded, so it gets the full reminder: $($_.Exception.Message)"
+        $prompt.WasReminded = $false
     }
     try {
         Remove-OldSessionFiles
     } catch {
         Write-HookError "old session files were not removed: $($_.Exception.Message)"
     }
+    return $prompt.WasReminded
+}
+
+function Get-FullReminder {
+    param([string]$Harness)
+    return (Read-PayloadText 'reminder.md') + (Get-ProjectRulesLine $Harness)
+}
+
+# Claude Code also fires the prompt event when a subagent hands back, so the full reminder goes out
+# once per session and later prompts point to the rule files. In band 4 the waiter command names
+# the session.
+function Get-ClaudePromptContext {
+    param($Usage)
+    $session = Get-HookField 'session_id'
+    $isSession = Test-PlainId $session
+    if ($isSession -and (Save-Prompt $session $Usage.Band)) {
+        $ruleFiles = [System.IO.Path]::Combine($HarnessHome, 'rules', 'unlazier-*.md')
+        $text = "Unlazier rules are active (summary given at the start of this session; rule files: $ruleFiles). Re-read the relevant rule before acting on it.`n"
+    } else {
+        $text = Get-FullReminder 'claude'
+    }
+    $text += $Usage.Line + "`n"
+    if ($isSession -and $Usage.Band -eq 4) {
+        $text += (Get-WaiterInstruction $session) + "`n"
+    }
+    return $text
 }
 
 # Takes a place among the running subagents when fewer than the band 2 limit are taken. A state
@@ -786,7 +872,18 @@ function Get-DispatchReason {
     # Without a session id the running subagents cannot be counted, so the call is allowed.
     $isClaudeSession = $Harness -eq 'claude' -and (Test-PlainId $session)
     switch ($usage.Band) {
-        1 { return '' }
+        1 {
+            # Band 1 allows every launch but still counts it, so that the tool event can tell a
+            # launch sent alone from several sent in one message.
+            if ($isClaudeSession) {
+                try {
+                    Edit-SessionState (Get-SessionFile $session) { param($state) $state.Reservations += (Get-UnixTimeNow) }
+                } catch {
+                    Write-HookError "the allowed launch was not counted: $($_.Exception.Message)"
+                }
+            }
+            return ''
+        }
         2 {
             if (-not $isClaudeSession -or (Add-SubagentReservation (Get-SessionFile $session))) {
                 return ''
@@ -804,25 +901,202 @@ function Get-DispatchReason {
     }
 }
 
-# Records the band told to an agent; returns $false when that agent already heard it.
-function Set-AnnouncedBand {
-    param([string]$Path, [string]$Key, [int]$Band)
+# The facts of a tool call that the tool event acts on: the tool name, whether the call launched a
+# subagent in the background, whether it ran git commit, and the name of the skill it invoked
+# ($null for none, an empty name, or one longer than $MaxSkillNameCharacters code points).
+function Get-ToolCallFacts {
+    $tool = Get-HookField 'tool_name'
+    $toolInput = Get-JsonProperty $HookInput 'tool_input'
+    $command = Get-JsonProperty $toolInput 'command'
+    $skill = Get-JsonProperty $toolInput 'skill'
+    if ($tool -cne 'Skill' -or $skill -isnot [string] -or $skill -eq '' -or
+        [System.Text.Encoding]::UTF32.GetByteCount($skill) / 4 -gt $MaxSkillNameCharacters) {
+        $skill = $null
+    }
+    return @{
+        Tool = $tool
+        IsLaunched = (Get-JsonProperty (Get-JsonProperty $HookInput 'tool_response') 'status') -ceq 'async_launched'
+        IsCommit = $tool -ceq 'Bash' -and $command -is [string] -and [regex]::IsMatch($command, $GitCommitPattern)
+        Skill = $skill
+    }
+}
+
+# What the tool event owes the agent of the key for the call: band when the band changed since the
+# agent heard it; usage when the main agent is due the usage line (after a band change, when it last
+# heard it $UsageRefreshSeconds ago, or with the delegate section); capacity when the main agent
+# launched a subagent in the background in band 1 and it is the only one counted, running or about
+# to start; the rule sections for the step not given in this turn: delegate after an Agent call of
+# the main agent, commit after a git commit; and skill for a skill not recorded yet.
+function Get-OwedByTool {
+    param($State, [string]$Key, $Call, [int]$Band)
+    $isMain = $Key -ceq 'main'
+    $isBandChanged = "$($State.Announced[$Key])" -cne "$Band"
+    $given = Get-GivenSections $State $Key
+    $sections = @()
+    if ($isMain -and $Call.Tool -ceq 'Agent' -and $given -cnotcontains 'delegate') {
+        $sections += 'delegate'
+    }
+    if ($Call.IsCommit -and $given -cnotcontains 'commit') {
+        $sections += 'commit'
+    }
+    $owed = @()
+    if ($isBandChanged) {
+        $owed += 'band'
+    }
+    $isUsageDue = $isBandChanged -or ((Get-UnixTimeNow) - $State.UsageTold -ge $UsageRefreshSeconds) -or ($sections -ccontains 'delegate')
+    if ($isMain -and $isUsageDue) {
+        $owed += 'usage'
+    }
+    if ($isMain -and $Call.Tool -ceq 'Agent' -and $Call.IsLaunched -and $Band -eq 1 -and
+        ($State.Agents.Count + $State.Reservations.Count) -eq 1) {
+        $owed += 'capacity'
+    }
+    $owed += $sections
+    if ($null -ne $Call.Skill -and -not ($State.Skills[$Call.Skill] -is [bool] -and $State.Skills[$Call.Skill])) {
+        $owed += 'skill'
+    }
+    return , [string[]]$owed
+}
+
+# Returns what the tool event owes the agent and records it under the lock, so that the hooks of
+# parallel tool calls give each line once.
+function Save-OwedByTool {
+    param([string]$Path, [string]$Key, $Call, [int]$Band)
     $lock = Enter-StateLock $Path
     try {
         $state = Read-SessionState $Path
-        if ("$($state.Announced[$Key])" -ceq "$Band") {
-            return $false
+        $owed = Get-OwedByTool $state $Key $Call $Band
+        if ($owed.Count -eq 0) {
+            return , $owed
         }
-        $state.Announced[$Key] = $Band
+        if ($owed -ccontains 'band') {
+            $state.Announced[$Key] = $Band
+        }
+        if ($owed -ccontains 'usage') {
+            $state.UsageTold = Get-UnixTimeNow
+        }
+        $sections = @($owed | Where-Object { $_ -cin @('delegate', 'commit') })
+        if ($sections.Count -gt 0) {
+            $state.Sections[$Key] = [object[]]((Get-GivenSections $state $Key) + $sections)
+        }
+        if ($owed -ccontains 'skill') {
+            $state.Skills[$Call.Skill] = $true
+        }
         Write-SessionState $Path $state
-        return $true
+        return , $owed
     } finally {
         Exit-StateLock $lock
     }
 }
 
-# The usage line, after any tool call, when the band changed since the agent last heard it. A
-# subagent hears only band 4, its signal to wrap up; the gate enforces the other bands.
+# The lines of an installed rule file; a Windows checkout may have turned them into CRLF.
+function Read-RuleLines {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return , [string[]]@()
+    }
+    return , [string[]](((Read-SharedText $Path) -replace "`r`n", "`n") -split "`n")
+}
+
+# The bullet of a Markdown rule file that starts with the given text, with its nested lines.
+function Get-RuleBullet {
+    param([string]$Path, [string]$Anchor)
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($line in (Read-RuleLines $Path)) {
+        if ($kept.Count -gt 0 -and $line -notmatch '^[ \t]') {
+            break
+        }
+        if ($kept.Count -gt 0 -or $line.StartsWith($Anchor, [System.StringComparison]::Ordinal)) {
+            $kept.Add($line)
+        }
+    }
+    return ($kept -join "`n").TrimEnd("`n")
+}
+
+# The "## " section of a Markdown file with the given title, numbered or not, up to the next "## "
+# or "---" line.
+function Get-MarkdownSection {
+    param([string]$Path, [string]$Title)
+    $kept = New-Object System.Collections.Generic.List[string]
+    $isFound = $false
+    foreach ($line in (Read-RuleLines $Path)) {
+        if ($isFound -and $line -match '^(## |---)') {
+            break
+        }
+        if ($line.StartsWith('## ', [System.StringComparison]::Ordinal)) {
+            $isFound = ($line.Substring(3) -replace '^[0-9]+\. ', '') -ceq $Title
+        }
+        if ($isFound) {
+            $kept.Add($line)
+        }
+    }
+    return ($kept -join "`n").TrimEnd("`n")
+}
+
+# The text of a rule section, read from the installed rule files so that the hook holds no copy of
+# it; '' when the file or its anchor is missing.
+function Get-SectionText {
+    param([string]$Name)
+    $parallelism = [System.IO.Path]::Combine($HarnessHome, 'rules', 'unlazier-parallelism.md')
+    try {
+        switch ($Name) {
+            'delegate' { return Get-RuleBullet $parallelism '- **Delegate by Criteria**' }
+            'stop' { return Get-RuleBullet $parallelism '- **Usage Is Not a Reason to Stop**' }
+            'commit' { return Get-MarkdownSection ([System.IO.Path]::Combine($ScriptDirectory, 'AGENTS.md')) 'Commit Messages' }
+            default { throw "unknown rule section '$Name'" }
+        }
+    } catch {
+        Write-HookError "the rule section '$Name' was not read: $($_.Exception.Message)"
+        return ''
+    }
+}
+
+# A rule section under its header, or '' when its text is missing.
+function Get-RuleForStep {
+    param([string]$Name)
+    $text = Get-SectionText $Name
+    if ($text -eq '') {
+        return ''
+    }
+    return "Unlazier rule for this step:`n$text"
+}
+
+# The rule sections for the step come first. The main agent hears the usage line, with the waiter
+# command in band 4, and after a lone launch in band 1 a question about work beside it. A subagent
+# hears only band 4, its signal to wrap up; the gate enforces the other bands.
+function Format-OwedContext {
+    param([string]$Key, [string]$Session, [string[]]$Owed, $Usage)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @('delegate', 'commit')) {
+        if ($Owed -ccontains $name) {
+            $rule = Get-RuleForStep $name
+            if ($rule -ne '') {
+                $lines.Add($rule)
+            }
+        }
+    }
+    if ($Key -cne 'main') {
+        if ($Owed -ccontains 'band' -and $Usage.Band -eq 4) {
+            $lines.Add("$($Usage.Text). Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run.")
+        }
+        return $lines -join "`n"
+    }
+    if ($Owed -ccontains 'usage') {
+        $lines.Add($Usage.Line)
+        if ($Usage.Band -eq 4) {
+            $lines.Add((Get-WaiterInstruction $Session))
+        }
+    }
+    if ($Owed -ccontains 'capacity') {
+        $lines.Add('1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?')
+    }
+    return $lines -join "`n"
+}
+
+# The usage line after any tool call, when the band changed since the agent last heard it or, for
+# the main agent, when it last heard it $UsageRefreshSeconds ago; the capacity question after a
+# lone background launch in band 1; the rule sections that govern the step, once per turn. Records
+# the skill the call invoked.
 function Get-ToolContext {
     $session = Get-HookField 'session_id'
     $agent = Get-HookField 'agent_id'
@@ -838,24 +1112,12 @@ function Get-ToolContext {
     }
     $usage = Get-UsageStatus 'claude'
     try {
-        $isNewBand = Set-AnnouncedBand (Get-SessionFile $session) $key $usage.Band
+        $owed = Save-OwedByTool (Get-SessionFile $session) $key (Get-ToolCallFacts) $usage.Band
     } catch {
-        Write-HookError "the band was not recorded: $($_.Exception.Message)"
+        Write-HookError "the tool call was not recorded: $($_.Exception.Message)"
         return ''
     }
-    if (-not $isNewBand) {
-        return ''
-    }
-    if ($key -ceq 'main') {
-        if ($usage.Band -eq 4) {
-            return "$($usage.Line)`n$(Get-WaiterInstruction $session)"
-        }
-        return $usage.Line
-    }
-    if ($usage.Band -eq 4) {
-        return "$($usage.Text). Band 4. Wrap up now: finish the current step at a consistent point (commit or checkpoint), report what is done and what is left, and end your run."
-    }
-    return ''
+    return Format-OwedContext $key $session $owed $usage
 }
 
 # The waiter runs while its record is current and its process lives.
@@ -890,8 +1152,10 @@ function Test-StopBlamesUsage {
     return [regex]::IsMatch((Get-HookField 'last_assistant_message'), $UsageStopPattern, $options)
 }
 
-# Returns how many subagents are running and marks them as held, or 0 when none of them is new since
-# the last hold, so a session with nothing else to do is not held again.
+# Returns how many subagents are running, how many places the gate counts as taken, and whether the
+# stop rule section is still owed in this turn, then marks the running ones as held and the section
+# as given; returns $null when none of them is new since the last hold, so a session with nothing
+# else to do is not held again.
 function Set-WaitingStopMark {
     param([string]$Path)
     $lock = Enter-StateLock $Path
@@ -899,37 +1163,53 @@ function Set-WaitingStopMark {
         $state = Read-SessionState $Path
         $running = @($state.Agents.Keys)
         if (@($running | Where-Object { $state.Held[$_] -ne $true }).Count -eq 0) {
-            return 0
+            return $null
+        }
+        $given = Get-GivenSections $state 'main'
+        $mark = @{
+            Running = $running.Count
+            Taken = $state.Agents.Count + $state.Reservations.Count
+            IsStopOwed = $given -cnotcontains 'stop'
         }
         $held = [ordered]@{}
         $running | ForEach-Object { $held[$_] = $true }
         $state.Held = $held
+        $state.Sections['main'] = [object[]](@($given | Where-Object { $_ -cne 'stop' }) + 'stop')
         Write-SessionState $Path $state
-        return $running.Count
+        return $mark
     } finally {
         Exit-StateLock $lock
     }
 }
 
-# Why a turn that ends while subagents run must go on once, or ''.
+# Why a turn that ends while subagents run must go on once, or ''. In band 2 the message offers a
+# launch only while the gate would allow one, so it counts the places as Add-SubagentReservation
+# does. The first hold of a turn adds the rule against ending it over usage.
 function Get-WaitingStopReason {
     param($Usage, [string]$Session)
     try {
-        $count = Set-WaitingStopMark (Get-SessionFile $Session)
+        $mark = Set-WaitingStopMark (Get-SessionFile $Session)
     } catch {
         # The hook never holds a turn over a failure of its own.
         Write-HookError "the running subagents could not be checked: $($_.Exception.Message)"
         return ''
     }
-    if ($count -eq 0) {
+    if ($null -eq $mark) {
         return ''
     }
-    if ($Usage.Band -eq 1 -or ($Usage.Band -eq 2 -and $count -lt $Band2SubagentLimit)) {
+    if ($Usage.Band -eq 1 -or ($Usage.Band -eq 2 -and $mark.Taken -lt $Band2SubagentLimit)) {
         $action = 'start or continue work that is independent of them'
     } else {
         $action = 'continue, without starting a subagent, work in this session that is independent of them'
     }
-    return "$($Usage.Line) $count subagent(s) still running. Before ending the turn, ${action}: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
+    $reason = "$($Usage.Line) $($mark.Running) subagent(s) still running. Before ending the turn, ${action}: other tasks of the request, preparation of the next step, checks of what already finished. End the turn only if nothing independent is left or a decision belongs to the user, and say which."
+    if ($mark.IsStopOwed) {
+        $rule = Get-SectionText 'stop'
+        if ($rule -ne '') {
+            $reason += "`n$rule"
+        }
+    }
+    return $reason
 }
 
 # Why the turn must go on, or '' to let it end. A stop the hook already continued always ends, so
@@ -990,6 +1270,8 @@ function Update-SubagentCount {
                 param($state)
                 $state.Agents.Remove($agent)
                 $state.Announced.Remove($agent)
+                $state.Held.Remove($agent)
+                $state.Sections.Remove($agent)
             }
         }
     } catch {
@@ -1275,14 +1557,10 @@ function Get-Context {
     switch ($EventName) {
         'prompt' {
             $usage = Get-UsageStatus $Harness
-            $text = (Read-PayloadText 'reminder.md') + (Get-ProjectRulesLine $Harness) + $usage.Line + "`n"
-            $session = Get-HookField 'session_id'
-            if ($Harness -eq 'claude' -and (Test-PlainId $session)) {
-                # A band 4 prompt ends with the exact waiter command of its session.
-                if ($usage.Band -eq 4) {
-                    $text += (Get-WaiterInstruction $session) + "`n"
-                }
-                Save-MainBand $session $usage.Band
+            if ($Harness -eq 'claude') {
+                $text = Get-ClaudePromptContext $usage
+            } else {
+                $text = (Get-FullReminder $Harness) + $usage.Line + "`n"
             }
         }
         'compact' {
