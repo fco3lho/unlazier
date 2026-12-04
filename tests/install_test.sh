@@ -917,7 +917,8 @@ test_dispatch_gate_counts_running_subagents() {
     write_claude_usage "$home" 50 10
     for index in 1 2 3 4; do claude_hook "$home" agent-start "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
     check "band 1 allows with four running" dispatch_allowed "$home" t0
-    for index in 1 2 3 4; do claude_hook "$home" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
+    claude_hook "$home" agent-start '{"session_id":"s1","agent_id":"a5"}'
+    for index in 1 2 3 4 5; do claude_hook "$home" agent-stop "{\"session_id\":\"s1\",\"agent_id\":\"a$index\"}"; done
 
     write_claude_usage "$home" 80 10
     check "band 2 allows the first subagent" dispatch_allowed "$home" t1
@@ -1224,6 +1225,44 @@ test_prompt_gives_the_full_reminder_once() {
         check "a session state that cannot be read gives the full reminder" \
             test "$(first_line claude_hook "$home" prompt '{"session_id":"s1"}' 2>/dev/null)" = "$reminder"
     fi
+}
+
+# The tool hook input of an Agent call of the main agent, or of the given subagent, with the given
+# result status.
+launch_input() {
+    jq -cn --arg status "$1" --arg agent "${2:-}" '{session_id: "s1", tool_name: "Agent",
+        tool_response: {status: $status}} + (if $agent == "" then {} else {agent_id: $agent} end)'
+}
+
+# How many times the tool hook gives the capacity question after an Agent call.
+capacity_questions() {
+    tool_context "$1" "$(launch_input "$2" "${3:-}")" \
+        | grep -cxF "1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?"
+}
+
+test_tool_hook_asks_for_work_beside_a_lone_launch() {
+    local home
+    echo "a lone background launch in band 1 asks for work beside it"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    write_claude_usage "$home" 50 10
+    claude_hook "$home" prompt '{"session_id":"s1"}' >/dev/null
+    check "band 1 allows a launch silently" dispatch_allowed "$home" t1
+    check "band 1 counts the allowed launch" json_has <(session_state "$home") '(.reservations | length) == 1'
+    check "a lone background launch asks for work beside it" test "$(capacity_questions "$home" async_launched)" = 1
+    start_agent "$home" a1
+    check "the started subagent still counts as one" test "$(capacity_questions "$home" async_launched)" = 1
+    check "a launch that did not go to the background does not ask" test "$(capacity_questions "$home" completed)" = 0
+    check "a launch by a subagent does not ask" test "$(capacity_questions "$home" async_launched a1)" = 0
+    claude_hook "$home" dispatch "$(dispatch_input t2)"
+    check "two launches sent in one message do not ask" test "$(capacity_questions "$home" async_launched)" = 0
+
+    rm -f "$home/.claude/unlazier/state/session-s1.json"
+    check "a launch that was never counted does not ask" test "$(capacity_questions "$home" async_launched)" = 0
+    write_claude_usage "$home" 80 10
+    claude_hook "$home" dispatch "$(dispatch_input t3)"
+    check "a lone launch in band 2 does not ask" test "$(capacity_questions "$home" async_launched)" = 0
 }
 
 # A stand-in for sleep that records how long the waiter asked to sleep and the state at that moment.
@@ -1691,6 +1730,7 @@ main() {
     test_waiting_stop_counts_as_the_gate
     test_tool_hook_refreshes_the_usage_line
     test_prompt_gives_the_full_reminder_once
+    test_tool_hook_asks_for_work_beside_a_lone_launch
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload

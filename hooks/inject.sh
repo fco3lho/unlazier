@@ -10,14 +10,16 @@
 #                instructions may have been summarized away.
 #   subagent     (Codex) prints only the usage line as PostToolUse context after each subagent call.
 #   dispatch     (Claude Code, Codex) denies a subagent call that the usage band does not allow and
-#                prints nothing otherwise.
+#                prints nothing otherwise; in Claude Code it counts each allowed call until its
+#                subagent starts.
 #   gate         (Claude Code) runs before every tool call, in the main agent and in subagents;
 #                denies a call that a gate of the project's .unlazier/gates.json matches and
 #                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
 #                the usage line when the band changed since that agent last heard it, or to the main
-#                agent when it last heard it USAGE_REFRESH_SECONDS ago, and tells subagents to wrap
-#                up in band 4.
+#                agent when it last heard it USAGE_REFRESH_SECONDS ago, asks the main agent for work
+#                beside a lone background subagent in band 1, and tells subagents to wrap up in
+#                band 4.
 #   stop         (Claude Code) keeps the turn going in band 4 until the waiter runs, once when the
 #                agent ends the turn over usage in bands 2 and 3, and once per running subagent when
 #                it ends the turn in bands 1 to 3 while subagents run.
@@ -187,15 +189,27 @@ def current: (if type == "object" then . else {} end)
     | .usage_told = (.usage_told | if type == "number" then . else 0 end);
 '
 
-# What the tool event owes the agent, as words separated by spaces, from the session state: band
-# when the band changed since the agent heard it, and usage when the main agent is due the usage
-# line (after a band change, or when it last heard it USAGE_REFRESH_SECONDS ago). Empty when
-# nothing is owed, the common case. The state of a missing file has no usage_told, so it is due.
+# The facts of a tool call that the tool event acts on, from the hook input: the tool name, and
+# whether the call launched a subagent in the background.
+# shellcheck disable=SC2016
+TOOL_CALL_PROGRAM='
+def field($name): if type == "object" then .[$name] else null end;
+{tool: .tool_name, launched: ((.tool_response | field("status")) == "async_launched")}
+'
+
+# What the tool event owes the agent, as words separated by spaces, from the session state and the
+# facts of the call: band when the band changed since the agent heard it, usage when the main agent
+# is due the usage line (after a band change, or when it last heard it USAGE_REFRESH_SECONDS ago),
+# and capacity when the main agent launched a subagent in the background in band 1 and it is the
+# only one counted, running or about to start. Empty when nothing is owed, the common case. The
+# state of a missing file has no usage_told, so it is due.
 # shellcheck disable=SC2016
 TOOL_OWED_PROGRAM='
 ((.announced[$key] // "none" | tostring) != ($band | tostring)) as $band_changed
 | [if $band_changed then "band" else empty end,
-   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh) then "usage" else empty end]
+   if $key == "main" and ($band_changed or now - (.usage_told // 0) >= $refresh) then "usage" else empty end,
+   if $key == "main" and $call.tool == "Agent" and $call.launched == true and $band == 1
+       and (.agents | length) + (.reservations | length) == 1 then "capacity" else empty end]
 | join(" ")
 '
 
@@ -467,7 +481,14 @@ dispatch_reason() {
     load_usage "$harness"
     session="$(hook_field session_id)"
     case "$BAND" in
-        1) ;;
+        1)
+            # Band 1 allows every launch but still counts it, so that the tool event can tell a
+            # launch sent alone from several sent in one message.
+            if [ "$harness" = claude ] && is_plain_id "$session"; then
+                file="$(session_file "$session")"
+                with_lock "$file" write_state "$file" '.reservations += [now]' || true
+            fi
+            ;;
         2)
             # Without a session id or a usable state the running subagents cannot be counted, so the
             # call is allowed.
@@ -503,23 +524,31 @@ has_word() {
     esac
 }
 
-# What the tool event owes the agent of the given key; reads the session state on standard input.
+# The facts of the tool call as JSON; a hook input they cannot be read from gives none.
+tool_call_facts() {
+    printf '%s' "$HOOK_INPUT" | jq -c "$TOOL_CALL_PROGRAM" 2>/dev/null || echo '{}'
+}
+
+# What the tool event owes the agent of the given key for the call of the given facts; reads the
+# session state on standard input.
 owed_by_tool() {
-    jq -r --arg key "$1" --argjson band "$BAND" --argjson refresh "$USAGE_REFRESH_SECONDS" "$TOOL_OWED_PROGRAM"
+    jq -r --arg key "$1" --argjson call "$2" --argjson band "$BAND" \
+        --argjson refresh "$USAGE_REFRESH_SECONDS" "$TOOL_OWED_PROGRAM"
 }
 
 # Prints what the tool event owes the agent and records it, so that the hooks of parallel tool calls
 # give each line once; fails when nothing is owed. The caller holds the lock.
 claim_owed() {
-    local file="$1" key="$2" owed
-    owed="$(read_state "$file" | owed_by_tool "$key")" || return 1
+    local file="$1" key="$2" facts="$3" owed
+    owed="$(read_state "$file" | owed_by_tool "$key" "$facts")" || return 1
     [ -n "$owed" ] || return 1
     write_state "$file" "$TOOL_RECORD_PROGRAM" --arg owed "$owed" --arg key "$key" --argjson band "$BAND" || return 1
     echo "$owed"
 }
 
-# The main agent hears the usage line, with the waiter command in band 4. A subagent hears only
-# band 4, its signal to wrap up; the gate enforces the other bands.
+# The main agent hears the usage line, with the waiter command in band 4, and after a lone launch in
+# band 1 a question about work beside it. A subagent hears only band 4, its signal to wrap up; the
+# gate enforces the other bands.
 print_owed() {
     local key="$1" session="$2" owed="$3"
     if [ "$key" != main ]; then
@@ -535,13 +564,17 @@ print_owed() {
             echo
         fi
     fi
+    if has_word capacity "$owed"; then
+        echo "1 subagent running in band 1: is there independent work for another one, or for this session, while it runs?"
+    fi
     return 0
 }
 
 # The usage line after any tool call, when the band changed since the agent last heard it or, for
-# the main agent, when it last heard it USAGE_REFRESH_SECONDS ago.
+# the main agent, when it last heard it USAGE_REFRESH_SECONDS ago; the capacity question after a
+# lone background launch in band 1.
 tool_context() {
-    local session agent key file owed
+    local session agent key file facts owed
     session="$(hook_field session_id)"
     agent="$(hook_field agent_id)"
     is_plain_id "$session" || return 0
@@ -552,9 +585,10 @@ tool_context() {
     fi
     file="$(session_file "$session")"
     load_usage claude
+    facts="$(tool_call_facts)"
     # Nothing owed, the common case, needs no lock.
-    [ -n "$(read_state "$file" | owed_by_tool "$key")" ] || return 0
-    owed="$(with_lock "$file" claim_owed "$file" "$key")" || return 0
+    [ -n "$(read_state "$file" | owed_by_tool "$key" "$facts")" ] || return 0
+    owed="$(with_lock "$file" claim_owed "$file" "$key" "$facts")" || return 0
     print_owed "$key" "$session" "$owed"
 }
 
