@@ -167,6 +167,8 @@ test_install_adds_all_layers() {
         '.hooks.SubagentStop | any(.hooks | any(.command | contains("inject.sh\" claude agent-stop")))'
     check "Claude subagent gate hook" json_has "$home/.claude/settings.json" \
         '.hooks.PreToolUse | any(.matcher == "Agent" and (.hooks | any(.command | contains("inject.sh\" claude dispatch"))))'
+    check "Claude project gate hook before every tool" json_has "$home/.claude/settings.json" \
+        '.hooks.PreToolUse | any((has("matcher") | not) and (.hooks | any(.command | contains("inject.sh\" claude gate"))))'
     check "Claude status line installed" json_has "$home/.claude/settings.json" \
         '.statusLine.command | contains("claude-statusline.sh")'
     check "Claude status line refreshes every minute" json_has "$home/.claude/settings.json" \
@@ -1184,6 +1186,195 @@ test_upgrade_removes_obsolete_payload() {
     check "no restart notice without waiters" test -z "$(printf '%s' "$output" | grep 'restart sessions opened before')"
 }
 
+GATE_PREFIX="Project gate (.unlazier/gates.json): "
+
+# Runs the gate event from a project folder, as Claude Code does, with the given hook input.
+gate_hook() {
+    local home="$1" folder="$2" input="$3"
+    (cd "$folder" && printf '%s' "$input" | bash "$home/.claude/unlazier/inject.sh" claude gate)
+}
+
+gate_denies() { gate_hook "$@" | is_denied; }
+gate_denial() { gate_hook "$@" | jq -r '.hookSpecificOutput.permissionDecisionReason'; }
+gate_errors() { { gate_hook "$@" >/dev/null; } 2>&1; }
+
+# An allowed call prints nothing and succeeds: any other status could block it in Claude Code.
+gate_allows() {
+    local output
+    output="$(gate_hook "$@" 2>/dev/null)" && test -z "$output"
+}
+
+bash_call() {
+    jq -cn --arg command "$1" --arg session "${2:-s1}" '{session_id: $session, tool_name: "Bash", tool_input: {command: $command}}'
+}
+
+file_call() { jq -cn --arg tool "$1" --arg path "$2" '{session_id: "s1", tool_name: $tool, tool_input: {file_path: $path}}'; }
+
+# Writes standard input as the project's gates file.
+write_gates() {
+    mkdir -p "$1/.unlazier"
+    cat > "$1/.unlazier/gates.json"
+}
+
+# Runs a command with a jq that logs each call to jq.log in the given folder and fails.
+with_failing_jq() {
+    local tools="$1"
+    shift
+    printf '#!/bin/bash\necho called >> "%s/jq.log"\nexit 1\n' "$tools" > "$tools/jq"
+    chmod +x "$tools/jq"
+    PATH="$tools:$PATH" "$@"
+}
+
+test_project_gates_match_calls() {
+    local home project tools input
+    echo "project gates deny the tool calls they match"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    git -C "$project" init -q
+    mkdir -p "$project/src"
+    tools="$(new_home)"
+    input="$(bash_call 'cat src/a.ts')"
+
+    check "no gates file allows the call" with_failing_jq "$tools" gate_allows "$home" "$project" "$input"
+    check "no gates file starts no jq" file_absent "$tools/jq.log"
+    jq -n '{gates: [
+        {tool: "Bash", command_matches: "^(cat|sed|head|tail) ", paths: ["src/**"],
+         deny: "Read files under src/ with the Read tool."},
+        {tool: "Bash", command_matches: "gh pr create", deny: "Open pull requests from the web page."},
+        {tool: "Edit", paths: ["docs/*.md"], deny: "The docs are generated."},
+        {tool: "NotebookEdit", paths: ["src/**"], deny: "Notebooks are read-only."},
+        {tool: "WebFetch", command_matches: ".", deny: "Never matches a call without a command."}]}' \
+        | write_gates "$project"
+    check "a failing jq allows the call" with_failing_jq "$tools" gate_allows "$home" "$project" "$input"
+    check "a gates file starts jq" test -s "$tools/jq.log"
+
+    check "a tool without gates is allowed" gate_allows "$home" "$project" "$(file_call Read "$project/src/a.ts")"
+    check "a matching command is denied" gate_denies "$home" "$project" "$(bash_call 'gh pr create --fill')"
+    check "the denial names the gates file and its message" \
+        test "$(gate_denial "$home" "$project" "$(bash_call 'gh pr create --fill')")" = "${GATE_PREFIX}Open pull requests from the web page."
+    check "a command that does not match is allowed" gate_allows "$home" "$project" "$(bash_call 'gh pr list')"
+    check "a command pattern never matches a call without a command" gate_allows "$home" "$project" \
+        '{"session_id":"s1","tool_name":"WebFetch","tool_input":{"url":"https://example.com"}}'
+    check "a file inside the glob is denied" gate_denies "$home" "$project" "$(file_call Edit "$project/docs/guide.md")"
+    check "a file outside the glob is allowed" gate_allows "$home" "$project" "$(file_call Edit "$project/guide.md")"
+    check "* does not cross a slash" gate_allows "$home" "$project" "$(file_call Edit "$project/docs/api/guide.md")"
+    check "a notebook path is a candidate" gate_denies "$home" "$project" "$(jq -cn --arg path "$project/src/n.ipynb" \
+        '{session_id: "s1", tool_name: "NotebookEdit", tool_input: {notebook_path: $path}}')"
+    check "a path gate never matches a call without a path" gate_allows "$home" "$project" \
+        '{"session_id":"s1","tool_name":"Edit","tool_input":{}}'
+    check "a relative path in a command is denied" gate_denies "$home" "$project" "$input"
+    check "a ./ path in a command is denied" gate_denies "$home" "$project" "$(bash_call 'head -n 5 ./src/a.ts')"
+    check "an absolute path under the root is denied" gate_denies "$home" "$project" "$(bash_call "tail $project/src/a.ts")"
+    check "a double-quoted path is denied" gate_denies "$home" "$project" "$(bash_call 'cat "src/a.ts"')"
+    check "a single-quoted path is denied" gate_denies "$home" "$project" "$(bash_call "sed -n 1p 'src/a.ts'")"
+    check "** crosses slashes" gate_denies "$home" "$project" "$(bash_call 'cat src/deep/er/a.ts')"
+    check "the pattern without the path is allowed" gate_allows "$home" "$project" "$(bash_call 'cat README.md')"
+    check "the path without the pattern is allowed" gate_allows "$home" "$project" "$(bash_call 'grep -n x src/a.ts')"
+    check "the first denying gate wins" test "$(gate_denial "$home" "$project" "$(bash_call 'cat src/a.ts; gh pr create')")" \
+        = "${GATE_PREFIX}Read files under src/ with the Read tool."
+    check "a subagent call is gated" gate_denies "$home" "$project" \
+        '{"session_id":"s1","agent_id":"a1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"cat src/a.ts"}}'
+    check "the root is the repository top level from a subfolder" \
+        gate_denies "$home" "$project/src" "$(file_call Edit "$project/docs/guide.md")"
+    check "the gate event is only for Claude" \
+        test "$(bash "$home/.claude/unlazier/inject.sh" codex gate </dev/null >/dev/null 2>&1; echo $?)" = "2"
+}
+
+test_project_gates_require_skills() {
+    local home project state
+    echo "a project gate with a skill is satisfied once the skill ran in the session"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    state="$home/.claude/unlazier/state"
+    mkdir -p "$state"
+    jq -n '{gates: [
+        {tool: "Bash", command_matches: "gh pr create", requires_skill: "review", deny: "Run the review skill first."},
+        {tool: "Bash", command_matches: "git push", requires_skill: "requesting-code-review",
+         deny: "Request a code review first."}]}' | write_gates "$project"
+
+    check "the gate denies before the skill ran" gate_denies "$home" "$project" "$(bash_call 'gh pr create')"
+    printf '{"skills": {"prereview": true, "review-later": true}}' > "$state/session-s1.json"
+    check "another skill that contains the name does not count" gate_denies "$home" "$project" "$(bash_call 'gh pr create')"
+    printf '{"skills": {"review": true}}' > "$state/session-s1.json"
+    check "the gate allows once the skill ran" gate_allows "$home" "$project" "$(bash_call 'gh pr create')"
+    check "another session still needs the skill" gate_denies "$home" "$project" "$(bash_call 'gh pr create' s2)"
+    check "a satisfied gate lets a later gate deny" \
+        test "$(gate_denial "$home" "$project" "$(bash_call 'gh pr create && git push')")" = "${GATE_PREFIX}Request a code review first."
+    printf '{"skills": {"superpowers:requesting-code-review": true}}' > "$state/session-s1.json"
+    check "a plugin skill satisfies its plain name" gate_allows "$home" "$project" "$(bash_call 'git push')"
+    printf '{"skills": ["requesting-code-review"]}' > "$state/session-s1.json"
+    check "skills of the wrong shape count as none" gate_denies "$home" "$project" "$(bash_call 'git push')"
+}
+
+test_project_gates_untrusted_files() {
+    local home project input emoji
+    echo "project gates keep control characters out and never block by accident"
+    home="$(new_home)"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    project="$(new_project "$home/project")"
+    input="$(bash_call 'rm -rf build')"
+    emoji="$(printf '\360\237\230\200')"
+
+    jq -n --arg deny "$(printf 'Stop\007 here\342\200\256\n now')$(repeat_text "$emoji" 400)" \
+        '{gates: [{tool: "Bash", deny: $deny}]}' | write_gates "$project"
+    check "the message loses control characters and stops at 300 characters" \
+        test "$(gate_denial "$home" "$project" "$input")" = "${GATE_PREFIX}Stop here now$(repeat_text "$emoji" 287)..."
+
+    printf '{"gates": [' | write_gates "$project"
+    check "invalid JSON allows the call" gate_allows "$home" "$project" "$input"
+    check "invalid JSON is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is not valid JSON"
+    printf '[{"tool": "Bash", "deny": "Not in an object."}]' | write_gates "$project"
+    check "a file that is not an object allows the call" gate_allows "$home" "$project" "$input"
+    check "a file that is not an object is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is not a JSON object with a gates array"
+    { printf '{"gates": [{"tool": "Bash", "deny": "Too large."}], "padding": "'; printf '%070000d' 0; printf '"}'; } \
+        | write_gates "$project"
+    check "an oversized file allows the call" gate_allows "$home" "$project" "$input"
+    check "an oversized file is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it is larger than 65536 bytes"
+    printf '{"gates": [{"tool": "Bash", "deny": "Unreadable."}]}' | write_gates "$project"
+    chmod 000 "$project/.unlazier/gates.json"
+    check "an unreadable file allows the call" gate_allows "$home" "$project" "$input"
+    check "an unreadable file is reported" test "$(gate_errors "$home" "$project" "$input")" \
+        = "inject.sh: ignoring .unlazier/gates.json: it cannot be read"
+    chmod 644 "$project/.unlazier/gates.json"
+
+    jq -n '{gates: [{tool: "Bash"}, {tool: "Bash", deny: ""}, 7, {tool: "Bash", paths: "src/**", deny: "Paths must be a list."},
+        {tool: "Bash", command_matches: "(", deny: "Invalid pattern."}, {tool: "Bash", command_matches: "^rm ", deny: "Do not delete."}]}' \
+        | write_gates "$project"
+    check "malformed gates and an invalid pattern deny nothing" gate_allows "$home" "$project" "$(bash_call 'ls')"
+    check "a valid gate after them still denies" test "$(gate_denial "$home" "$project" "$input")" = "${GATE_PREFIX}Do not delete."
+    check "malformed gates are skipped silently" test -z "$(gate_errors "$home" "$project" "$input")"
+    jq -n '{gates: ([range(50)] | map({tool: "Read", deny: "Not this one."})) + [{tool: "Bash", deny: "Gate 51."}]}' \
+        | write_gates "$project"
+    check "only the first 50 gates are evaluated" gate_allows "$home" "$project" "$input"
+}
+
+test_project_gate_hook_installed() {
+    local home settings
+    echo "the installer registers the project gate hook once and removes it"
+    home="$(new_home)"
+    settings="$home/.claude/settings.json"
+    mkdir -p "$home/.claude"
+    jq -n '{hooks: {PreToolUse: [{hooks: [{type: "command", command: "my-guard"}]}]}}' > "$settings"
+    run_installer "$home" --harness claude >/dev/null 2>&1
+    run_installer "$home" --harness claude >/dev/null 2>&1
+
+    check "one gate hook for every tool" json_has "$settings" '[.hooks.PreToolUse[] | select(has("matcher") | not)
+        | .hooks[] | select(.command | contains("inject.sh\" claude gate"))] | length == 1'
+    check "the user's hook for every tool is kept" json_has "$settings" \
+        '[.hooks.PreToolUse[].hooks[].command] | index("my-guard") != null'
+    check "the subagent gate stays next to it" json_has "$settings" '[.hooks.PreToolUse[] | select(.matcher == "Agent")
+        | .hooks[] | select(.command | contains("inject.sh\" claude dispatch"))] | length == 1'
+    check "the question alert stays next to it" has_alert_hook "$settings" PreToolUse AskUserQuestion
+    run_uninstaller "$home" --harness claude >/dev/null 2>&1
+    check "uninstall leaves only the user's hook" json_has "$settings" \
+        '. == {hooks: {PreToolUse: [{hooks: [{type: "command", command: "my-guard"}]}]}}'
+}
+
 test_statusline_saves_usage() {
     local home now output
     echo "Claude status line shows and saves usage"
@@ -1359,6 +1550,10 @@ main() {
     test_waiter
     test_upgrade_replaces_claude_usage_hooks
     test_upgrade_removes_obsolete_payload
+    test_project_gates_match_calls
+    test_project_gates_require_skills
+    test_project_gates_untrusted_files
+    test_project_gate_hook_installed
     test_statusline_saves_usage
     test_statusline_temporary_file_unpredictable
     test_statusline_upgrade

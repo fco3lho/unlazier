@@ -9,6 +9,9 @@
 #   subagent     (Codex) prints only the usage line as PostToolUse context after each subagent call.
 #   dispatch     (Claude Code, Codex) denies a subagent call that the usage band does not allow and
 #                prints nothing otherwise.
+#   gate         (Claude Code) runs before every tool call, in the main agent and in subagents;
+#                denies a call that a gate of the project's .unlazier/gates.json matches and
+#                prints nothing otherwise.
 #   tool         (Claude Code) runs after every tool call, in the main agent and in subagents; prints
 #                the usage line when the band changed since that agent last heard it, and tells
 #                subagents to wrap up in band 4.
@@ -36,6 +39,10 @@ MAX_SECTION_TITLES=12
 MAX_TITLE_CHARACTERS=60
 MAX_TITLE_LIST_CHARACTERS=400
 MAX_PROJECT_RULES_BYTES=65536
+GATES_FILE=".unlazier/gates.json"
+MAX_GATES_BYTES=65536
+MAX_GATES=50
+MAX_GATE_MESSAGE_CHARACTERS=300
 
 # Usage bands, as in rules/parallelism.md: a rounded percentage up to the first limit is band 1, up
 # to the second band 2, up to the third band 3, and above it band 4. The stricter window sets the band.
@@ -334,9 +341,11 @@ with_lock() {
     return 75
 }
 
-# Prints the project's own instruction file for the harness; fails for harnesses without one.
 # The harness runs the hook from the project, so the repository root comes from the working
 # directory, or the directory itself outside a repository.
+project_root() { git rev-parse --show-toplevel 2>/dev/null || pwd -P; }
+
+# Prints the project's own instruction file for the harness; fails for harnesses without one.
 project_rules_file() {
     local harness="$1" root name names
     case "$harness" in
@@ -345,7 +354,7 @@ project_rules_file() {
         gemini) names="GEMINI.md" ;;
         *) return 1 ;;
     esac
-    root="$(git rev-parse --show-toplevel 2>/dev/null)" || root="$(pwd -P)"
+    root="$(project_root)"
     for name in $names; do
         if [ -f "$root/$name" ]; then
             echo "$root/$name"
@@ -595,6 +604,91 @@ wait_for_reset() {
     echo "The usage window reset at $(jq -rn --argjson epoch "$RESUME_AT" '$epoch | todate'). Resume the plan where it stopped; read the usage line before starting subagents."
 }
 
+# The first gate of the gates file ($gates_text, raw) that denies the tool call on standard input,
+# as "deny<TAB><message>"; "ignore<TAB><reason>" for a file that cannot be used as a whole; or
+# nothing. A malformed gate is skipped and an invalid pattern disables only its own gate, so a
+# mistake in the file never blocks a call. The message comes from the repository but reaches the
+# model as hook output, so it is cleaned and capped like the project rule titles. A glob becomes an
+# anchored regular expression: ** matches anything, * and ? anything but a slash, the rest is literal.
+# shellcheck disable=SC2016  # jq program, not a shell expansion
+GATES_PROGRAM='
+def control: . < 32 or (. >= 127 and . < 160);
+def bidirectional: (. >= 8234 and . <= 8238) or (. >= 8294 and . <= 8297);
+def message: explode | map(select(control or bidirectional | not))
+    | if length > $max_message then (.[:$max_message] | implode) + "..." else implode end;
+def escaped: explode | map([.] | implode | if test("[\\\\.^$|()\\[\\]{}+]") then "\\" + . else . end) | join("");
+# [\s\S] also matches a newline, as [^/] does.
+def glob_regex: "\\A" + (split("**") | map(split("*") | map(split("?") | map(escaped) | join("[^/]"))
+    | join("[^/]*")) | join("[\\s\\S]*")) + "\\z";
+# Code points 34 and 39 are the double and the single quote.
+def quote: . == 34 or . == 39;
+def unquoted: explode | until(length == 0 or (.[0] | quote | not); .[1:])
+    | until(length == 0 or (.[-1] | quote | not); .[:-1]) | implode;
+def optional($key; condition): (has($key) | not) or (.[$key] | condition);
+def well_formed: type == "object" and (.tool | type) == "string" and (.deny | type) == "string" and .deny != ""
+    and optional("command_matches"; type == "string") and optional("requires_skill"; type == "string")
+    and optional("paths"; type == "array" and all(.[]; type == "string"));
+def command_matches($command): optional("command_matches";
+    . as $pattern | $command != null and (try ($command | test($pattern)) catch false));
+def paths_match($candidates): optional("paths"; map(glob_regex) as $regexes
+    | any($candidates[]; . as $candidate | any($regexes[]; . as $regex | $candidate | test($regex))));
+def satisfied($skills): has("requires_skill")
+    and (.requires_skill as $skill | any($skills[]; . == $skill or endswith(":" + $skill)));
+($gates_text | try {content: fromjson} catch null) as $parsed
+| if $parsed == null then "ignore\tit is not valid JSON"
+  elif ($parsed.content | type) != "object" or ($parsed.content.gates | type) != "array" then
+    "ignore\tit is not a JSON object with a gates array"
+  else
+    (.tool_input | if type == "object" then . else {} end) as $input
+    | (if ($input.command | type) == "string" then $input.command else null end) as $command
+    # Paths are the file arguments of file tools and every word of a command, quotes removed.
+    | ([$input.file_path, $input.notebook_path | strings]
+        + [$command // empty | splits("\\s+") | unquoted]
+        | map(ltrimstr($root + "/") | ltrimstr("./") | select(. != ""))) as $candidates
+    | ($state.skills | if type == "object" then keys else [] end) as $skills
+    | .tool_name as $tool
+    | first($parsed.content.gates[:$max_gates][] | select(well_formed and .tool == $tool
+        and command_matches($command) and paths_match($candidates) and (satisfied($skills) | not)))
+    | "deny\t\(.deny | message)"
+  end
+'
+
+# Reports a gates file that exists but cannot be used, and lets the call through: a broken file
+# must not stop every tool call of the project.
+ignore_gates() { echo "inject.sh: ignoring $GATES_FILE: $1" >&2; }
+
+# Why a gate of the project's gates file denies the tool call, or nothing. This hook runs before
+# every tool call of every project, so a project without the file is left before jq starts. Skills
+# invoked in the session satisfy the gates that require them; without a session, none counts.
+gate_reason() {
+    local root file session state='{}' verdict text
+    root="$(project_root)"
+    file="$root/$GATES_FILE"
+    [ -f "$file" ] || return 0
+    if [ ! -r "$file" ]; then
+        ignore_gates "it cannot be read"
+        return 0
+    fi
+    if [ "$(wc -c < "$file" | tr -d ' ')" -gt "$MAX_GATES_BYTES" ]; then
+        ignore_gates "it is larger than $MAX_GATES_BYTES bytes"
+        return 0
+    fi
+    session="$(hook_field session_id)"
+    if is_plain_id "$session"; then
+        state="$(read_state "$(session_file "$session")")"
+    fi
+    IFS=$'\t' read -r verdict text <<< "$(printf '%s' "$HOOK_INPUT" | jq -r --rawfile gates_text "$file" \
+        --argjson state "$state" --arg root "$root" --argjson max_gates "$MAX_GATES" \
+        --argjson max_message "$MAX_GATE_MESSAGE_CHARACTERS" "$GATES_PROGRAM" 2>/dev/null)"
+    case "$verdict" in
+        deny) echo "Project gate ($GATES_FILE): $text" ;;
+        ignore) ignore_gates "$text" ;;
+        # No gate denies the call, or jq failed, which must not block it either.
+        *) ;;
+    esac
+    return 0
+}
+
 require_harness() {
     local event="$1" harness="$2"
     shift 2
@@ -638,6 +732,10 @@ build_context() {
             require_harness "$event" "$harness" claude codex || return 1
             dispatch_reason "$harness"
             ;;
+        gate)
+            require_harness "$event" "$harness" claude || return 1
+            gate_reason
+            ;;
         tool)
             require_harness "$event" "$harness" claude || return 1
             tool_context
@@ -670,7 +768,7 @@ emit() {
                             '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $context}}'
                     fi
                     ;;
-                dispatch)
+                dispatch|gate)
                     # No output lets the call through; a deny decision blocks it and tells the model why.
                     if [ -n "$context" ]; then
                         jq -n --arg reason "$context" '{hookSpecificOutput: {hookEventName: "PreToolUse",
@@ -722,7 +820,7 @@ main() {
         exit $?
     fi
     if [ "$#" -ne 2 ] || [ "$2" = wait ]; then
-        echo "Usage: inject.sh <harness> <prompt|compact|subagent|dispatch|tool|stop|agent-start|agent-stop>" >&2
+        echo "Usage: inject.sh <harness> <prompt|compact|subagent|dispatch|gate|tool|stop|agent-start|agent-stop>" >&2
         echo "       inject.sh claude wait <session id>" >&2
         exit 2
     fi

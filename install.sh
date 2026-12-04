@@ -269,16 +269,20 @@ register_hooks() {
         claude)
             # The reminder reaches the model only with a prompt. The PostToolUse hook runs after
             # every tool call, in subagents too, and speaks only when the usage band changes; the
-            # PreToolUse hook blocks a subagent the band forbids, counting the running ones through
-            # SubagentStart and SubagentStop; the Stop hook keeps band 4 from ending without the waiter.
+            # PreToolUse hook for Agent blocks a subagent the band forbids, counting the running ones
+            # through SubagentStart and SubagentStop; the PreToolUse hook for every tool, in
+            # subagents too, applies the project's .unlazier/gates.json; the Stop hook keeps band 4
+            # from ending without the waiter.
             update_json_file "$home/settings.json" \
                 'without_ours_running("inject")
                  | add_hook("UserPromptSubmit"; ""; $prompt) | add_hook("SessionStart"; "compact"; $compact)
-                 | add_hook("PreToolUse"; "Agent"; $dispatch) | add_hook("PostToolUse"; ""; $tool)
+                 | add_hook("PreToolUse"; "Agent"; $dispatch) | add_hook("PreToolUse"; ""; $gate)
+                 | add_hook("PostToolUse"; ""; $tool)
                  | add_hook("Stop"; ""; $stop) | add_hook("SubagentStart"; ""; $agent_start)
                  | add_hook("SubagentStop"; ""; $agent_stop)' \
                 --arg prompt "$(hook_command claude prompt)" --arg compact "$(hook_command claude compact)" \
-                --arg dispatch "$(hook_command claude dispatch)" --arg tool "$(hook_command claude tool)" \
+                --arg dispatch "$(hook_command claude dispatch)" --arg gate "$(hook_command claude gate)" \
+                --arg tool "$(hook_command claude tool)" \
                 --arg stop "$(hook_command claude stop)" --arg agent_start "$(hook_command claude agent-start)" \
                 --arg agent_stop "$(hook_command claude agent-stop)"
             ;;
