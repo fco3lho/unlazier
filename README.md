@@ -13,7 +13,7 @@ AI coding assistants are powerful, but they often cut corners. They guess what y
 Unlazier is a set of rules that makes these assistants work more carefully. You install it once, and every AI coding tool you use follows the same rules in every project.
 
 - **One install, nine tools:** Claude Code, Codex CLI, Gemini CLI, Devin, Kiro, Cline, OpenCode, Amp, and GitHub Copilot CLI, on Linux, macOS, and Windows.
-- **Rules that stay in force:** in every tool that allows it, a short reminder repeats them with each message, so long sessions do not drift.
+- **Rules that stay in force:** in every tool that allows it, a short reminder repeats them with each message, so long sessions do not drift. In Claude Code, it comes once per session, and some rules come back at the step they govern.
 - **Paced by your usage limits:** the assistant works in parallel when there is room and slows down as your 5-hour and weekly windows fill. In Claude Code, it then waits for the reset on its own and picks the work back up, and hooks enforce each step.
 - **Sound alerts:** three beeps when the assistant needs you or finishes its turn.
 - **Safe to try:** it adds to your settings instead of replacing them, and the uninstaller removes only what it added.
@@ -41,7 +41,7 @@ Unlazier adds four layers to each tool. Every tool gets the same four layers; on
 | Layer | What it does | Why it matters |
 |-------|--------------|----------------|
 | **1. Rules** | Adds the rules to the tool's rules folder, one small file per rule, or to its global instructions file when the tool has no rules folder. The assistant reads them at the start of every session. | The assistant knows what is expected from the first message. |
-| **2. Reminder** | Sends a short summary of the rules again with each of your messages, and the core principles again after the conversation is compacted (Claude Code reloads the rule files itself, so there only the summary comes back). When the project has its own rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`), it also names that file and its sections. | In long sessions, instructions from the start lose weight as the conversation grows. The reminder keeps them fresh. |
+| **2. Reminder** | Sends a short summary of the rules again with each of your messages, and the core principles again after the conversation is compacted. Claude Code gets the summary with the first message of a session and after a compaction (it reloads the rule files itself), and one short line with later messages. When the project has its own rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`), it also names that file and its sections. | In long sessions, instructions from the start lose weight as the conversation grows. The reminder keeps them fresh. |
 | **3. Usage** | Adds a line to the reminder saying how much of your 5-hour and weekly usage limits is used, and which usage band applies. | The assistant can run tasks in parallel when there is room, slow down before you hit a limit, and in Claude Code wait for the reset and continue. |
 | **4. Alerts** | Plays three short beeps when the assistant asks for your permission, asks you a question, or finishes its turn. | You can look away while it works and come back when it needs you. |
 
@@ -165,6 +165,8 @@ On Windows, `~` means your user folder (`C:\Users\<you>`).
 
 If you moved a tool's settings with its own environment variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_CLI_HOME`, `KIRO_HOME`), the installer uses that location.
 
+One of the Claude Code hooks is a `PreToolUse` hook that runs before every tool call. It enforces the [project gates](#project-gates) a project declares, and does nothing in a project that has none.
+
 ## Usage Limits and Parallel Work
 
 Subscriptions such as Claude and ChatGPT limit how much you can use in a 5-hour window and in a week. Unlazier places each window in one of four bands, and the stricter of the two sets how the assistant works:
@@ -183,8 +185,9 @@ Helper agents started in an earlier band keep running until they finish. Without
 **Enforced, not only asked for (Claude Code):** hooks keep the bands without relying on the assistant's memory.
 
 - A hook on helper agents blocks the ones the band does not allow, counting the ones still running.
-- A hook after every tool call, in the assistant and in its helper agents, adds the usage line when the band changes and tells helper agents to wrap up in band 4. It prints nothing otherwise, so it costs no tokens.
-- A hook at the end of the turn keeps band 4 from ending without the waiter, and holds the turn once when the assistant tries to end it over usage in bands 2 and 3. In bands 1 to 3, it also holds the turn once when helper agents are still running, so the assistant looks for independent work before waiting; the same helper agents never hold it twice.
+- A hook after every tool call, in the assistant and in its helper agents, adds the usage line when the band changes, or when the last one is 10 minutes old or more, and tells helper agents to wrap up in band 4. On most tool calls it prints nothing and costs no tokens.
+- In band 1, the same hook adds one line after the assistant launches a helper agent in the background and that leaves exactly one running. The line asks whether there is independent work for another helper agent, or for the session itself, while that one runs. It never blocks.
+- A hook at the end of the turn keeps band 4 from ending without the waiter, and holds the turn once when the assistant tries to end it over usage in bands 2 and 3. In bands 1 to 3, it also holds the turn once when helper agents are still running, so the assistant looks for independent work before waiting, and its message then carries the rule "Usage Is Not a Reason to Stop"; the same helper agents never hold it twice.
 
 In Codex CLI, the hook on helper agents blocks them in bands 3 and 4.
 
@@ -205,11 +208,11 @@ When it parallelizes, it prefers, in this order and only between tasks that do n
     {"captured_at": 1794668291, "five_hour": {"used_percentage": 24, "resets_at": 1794683400}, "seven_day": {"used_percentage": 60, "resets_at": 1794978000}}
     ```
 
-    `captured_at` is the current time in seconds. Usage data is available only on Claude subscription plans, not with an API key. The usage line also follows any tool call that changes the band, so the assistant sees usage climb during a long turn.
+    `captured_at` is the current time in seconds. Usage data is available only on Claude subscription plans, not with an API key. The usage line also follows any tool call that changes the band, or that comes 10 minutes or more after the last usage line, so the assistant sees usage climb during a long turn, inside a band too.
 - **Codex CLI** writes usage into its own session log, which the reminder reads. Nothing to set up. The usage line also follows each subagent call.
 - **Other tools** do not expose usage, so the reminder says `Usage: unknown`, and band 2 applies.
 
-A reading older than 15 minutes counts as unknown. A window whose reset time has passed counts as 0% until the next reading.
+A reading older than 15 minutes counts as unknown. A window whose reset time has passed counts as 0% until the next reading. Right after a window resets, Claude Code can leave that window out for a moment; the Unlazier status line keeps the window that just reset, which counts as 0%, for up to 15 minutes or until a new reading arrives, so the reading does not turn unknown.
 
 ## Sound Alerts
 
@@ -255,6 +258,18 @@ The rules go to `~/.claude/rules/` rather than `~/.claude/CLAUDE.md`: Anthropic 
 
 Claude Code asks you to trust a folder before running hooks in it; the reminder starts working after you accept. Usage data needs a Claude subscription and a status line (see [Usage Limits](#usage-limits-and-parallel-work)).
 
+The reminder comes with the first message of a session and again after a compaction. Later messages, and the results that helper agents hand back, which Claude Code also treats as messages, get one line that points to the rules, plus the usage line. In long sessions, repeating the summary with every message added a steady cost to the context. The other tools still get the reminder with every message.
+
+Some rules also arrive with the step they govern, each at most once per turn:
+
+- "Delegate by Criteria", together with the usage line, after the first helper agent call of a turn.
+- The "Commit Messages" section after a `git commit` command. It arrives with the command's result, so it serves to check and correct the commit, not to prevent it.
+- "Usage Is Not a Reason to Stop" when the hook at the end of the turn holds it while helper agents run.
+
+The hook reads the text from the installed rule files at that moment.
+
+A project can also declare rules that a hook enforces; see [Project Gates](#project-gates).
+
 ### Codex CLI
 
 Codex runs a new hook only after you approve it. Open Codex, type `/hooks`, and approve the Unlazier hooks once. If a file named `AGENTS.override.md` exists in `~/.codex`, Codex ignores `AGENTS.md`, and the installer warns you. Codex reads at most 32 KiB of instructions in total by default; the Unlazier rules use about 18 KiB, so very long project instructions may be cut. You can raise the limit with `project_doc_max_bytes` in `~/.codex/config.toml`.
@@ -291,7 +306,7 @@ Copilot ignores what a prompt hook prints, so it gets the rules and alerts witho
 
 The principles in [`AGENTS.md`](AGENTS.md) shape how the assistant works:
 
-1. **Think Before Coding**: state assumptions, ask when something is unclear (one question at a time, with a recommended answer).
+1. **Think Before Coding**: state assumptions, ask when something is unclear (one question at a time, with a recommended answer; independent decisions can go together when you ask for it).
 2. **Simplicity First**: the smallest change that solves the problem, without speculative abstractions.
 3. **Surgical Changes**: touch only what the request needs and match the existing style.
 4. **Goal-Driven Execution**: define how success is checked, and verify before reporting done.
@@ -315,13 +330,48 @@ The topic rules in [`rules/`](rules/) add detail, each with a bad and a good exa
 | [`documentation.md`](rules/documentation.md) | Comments that explain why, plus run instructions |
 | [`parallelism.md`](rules/parallelism.md) | Pacing parallel work by usage limits, and what to delegate |
 
-The reminder that is sent with every message is in [`reminder.md`](reminder.md).
+The reminder is in [`reminder.md`](reminder.md).
 
 ## Customization
 
 - **Your own global rules:** write them in your tool's instructions file (for example `~/.claude/CLAUDE.md`), outside any Unlazier block, or in your own files in the rules folder with names that do not start with `unlazier`. They survive updates and uninstalls.
 - **Changing the Unlazier rules:** edit the files in a copy of this repository and run `./install.sh` (or `.\install.ps1`) from that copy. Edits made directly to the installed `unlazier-*.md` files or inside the installed block are replaced on the next install.
 - **Project rules:** each tool also reads instructions from your project folder (for example `AGENTS.md` or `CLAUDE.md`); those apply on top of the global rules.
+
+### Project Gates
+
+In Claude Code, a project can declare rules that a hook enforces. They go in `.unlazier/gates.json` at the root of the project. Unlazier's hook before every tool call denies a call that matches a gate and tells the assistant why. Gates apply to the assistant and to its helper agents.
+
+```json
+{
+  "gates": [
+    {"tool": "Bash", "command_matches": "^(cat|sed|head|tail) ", "paths": ["src/**"],
+     "deny": "Read files under src/ with the Read tool."},
+    {"tool": "Bash", "command_matches": "gh pr create", "requires_skill": "review",
+     "deny": "Run the review skill for this branch before opening the pull request."}
+  ]
+}
+```
+
+Here, the first gate denies a `cat`, `sed`, `head`, or `tail` command that names a file under `src/`, and the second denies `gh pr create` until the `review` skill was invoked in the session.
+
+| Field | Required | What it means |
+|-------|:--------:|---------------|
+| `tool` | Yes | The exact name of the tool. |
+| `deny` | Yes | The message the assistant gets when the gate denies a call. |
+| `command_matches` | No | A regular expression tested against the command of the call. |
+| `paths` | No | Glob patterns relative to the project root: `**` crosses folders, `*` and `?` do not. They are matched against the file of a file tool, or against each word of a command. |
+| `requires_skill` | No | The name of a skill. The gate stops denying once that skill was invoked in the session through the Skill tool; `plugin:skill` satisfies `skill`. |
+
+A gate denies a call when the tool matches, every condition the gate has matches, and its required skill was not invoked. The first gate that denies wins.
+
+Limits:
+
+- The file is read up to 64 KB and 50 gates. The message is cut to 300 characters, and control characters are removed from it.
+- A missing or invalid file, or an invalid gate, never blocks anything.
+- Regular expressions follow jq (Oniguruma) on Linux and macOS and .NET on Windows, so stay within what the two have in common.
+- A skill started by typing its slash command is not seen.
+- The gates file is repository content that can deny tool calls and speak to the assistant. Review it as you would a `CLAUDE.md` in a repository you do not trust.
 
 ## For Contributors
 

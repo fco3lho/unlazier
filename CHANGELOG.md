@@ -7,6 +7,23 @@ All notable changes to Unlazier (called Unlazier AI before version 2.1) are list
 ### Added
 
 - **Hold on a waiting stop (Claude Code):** in bands 1 to 3, the `Stop` hook holds the turn once when the assistant tries to end it while helper agents are still running, and asks it to do independent work or say that none is left. The same helper agents never hold the turn twice.
+- **Capacity line (Claude Code):** in band 1, after the assistant launches a helper agent in the background and that leaves exactly one running, the hook after every tool call adds one line asking whether there is independent work for another helper agent, or for the session itself, while that one runs. It never blocks.
+- **Rule text at the step it governs (Claude Code):** the hook delivers the text of a rule with the step it governs, each at most once per turn: "Delegate by Criteria" plus the usage line after the first helper agent call of a turn; the "Commit Messages" section after a `git commit` command, where it arrives with the command's result and so serves to check and correct the commit, not to prevent it; and "Usage Is Not a Reason to Stop" when the waiting stop holds the turn. The text is read from the installed rule files at that moment.
+- **Project gates (Claude Code):** a project can declare rules that a hook enforces, in `.unlazier/gates.json` at its root. A new `PreToolUse` hook on every tool denies a call that matches a gate and tells the assistant why, for the assistant and for its helper agents. A gate names a `tool` and a `deny` message, and can add `command_matches` (a regular expression tested against the command), `paths` (glob patterns relative to the project root), and `requires_skill` (the gate stops denying once that skill was invoked in the session through the Skill tool). The file is read up to 64 KB and 50 gates, the message is cut to 300 characters and stripped of control characters, and a missing or invalid file, or an invalid gate, never blocks anything. The README section "Project Gates" has the details and the limits.
+- The hook after every tool call also repeats the usage line when the last one is 10 minutes old or more, not only when the band changes, so a long turn sees its usage move inside a band.
+
+### Changed
+
+- **Reminder once per session (Claude Code):** the short reminder, with the rules summary and the project rules line, now comes with the first prompt of a session and after a compaction. Later prompts, and helper agent hand-backs, which Claude Code also treats as prompts, get one pointer line plus the usage line. In long sessions, the repeated summary added a steady cost to the context. The other tools still get the reminder with every prompt.
+- **One question at a time:** the rule now holds while the questions depend on each other. Independent decisions may be asked together, each with its recommended answer, when the user or the project asks for that. Some owners want independent decisions bundled, and the rule forbade it.
+- When the waiting stop holds the turn, its message also carries the rule "Usage Is Not a Reason to Stop".
+
+### Fixed
+
+- Right after a usage window reset, Claude Code can omit that window for a moment, and the reading counted as unknown (band 2) for one tool call. The status line now keeps the window that just reset, which counts as 0%, for up to 15 minutes or until a new reading arrives.
+- The waiting stop now holds again for a helper agent that restarts with the same id.
+- In band 2, the message of the waiting stop no longer invites a launch that the gate would deny when a launch is already pending.
+- An unreadable session file no longer makes the band 2 gate deny.
 
 ## [2.5.0] - 2026-11-25
 
