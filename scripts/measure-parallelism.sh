@@ -54,6 +54,7 @@ reduce (inputs | fromjson? | objects | select(in_window)) as $record (
 # shellcheck disable=SC2016  # jq program, not a shell expansion
 TOTALS_PROGRAM='
 def ratio($part; $whole; $scale): if $whole == 0 then "n/a" else ($part * $scale * 10 / $whole | round) / 10 end;
+def percent($part; $whole): ratio($part; $whole; 100) | if type == "number" then "\(.)%" else . end;
 [inputs | select(.readings > 0)] as $sessions
 | [$sessions[].messages[]] as $messages
 | ([$messages[].tools] | add // 0) as $calls
@@ -62,7 +63,7 @@ def ratio($part; $whole; $scale): if $whole == 0 then "n/a" else ($part * $scale
 | "Sessions with Unlazier usage lines: \($sessions | length)",
   "Band 1 tool calls: \($calls)",
   "Band 1 subagent launches: \($launches) (\(ratio($launches; $calls; 100)) per 100 tool calls)",
-  "Band 1 messages with 2 or more tool calls: \($parallel) of \($messages | length) (\(ratio($parallel; $messages | length; 100))%)",
+  "Band 1 messages with 2 or more tool calls: \($parallel) of \($messages | length) (\(percent($parallel; $messages | length)))",
   "Band 1 messages launching 2 or more subagents: \([$messages[] | select(.launches >= 2)] | length)",
   "Waiting stops held: \([$sessions[].holds] | add // 0)",
   "Capacity questions: \([$sessions[].capacity] | add // 0)"

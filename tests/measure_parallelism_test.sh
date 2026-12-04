@@ -106,6 +106,8 @@ test_window_limits() {
         reports "Band 1 tool calls: 2" --since 2026-12-01T10:00:00Z --until 2026-12-01T10:00:02Z
     check "an empty window reports no rate" \
         reports "Band 1 subagent launches: 0 (n/a per 100 tool calls)" --since 2027-01-01
+    check "an empty window reports no share" \
+        reports "Band 1 messages with 2 or more tool calls: 0 of 0 (n/a)" --since 2027-01-01
 }
 
 test_rejects_bad_options() {
