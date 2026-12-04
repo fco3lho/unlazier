@@ -1615,6 +1615,9 @@ test_project_gates_require_skills() {
     check "a plugin skill satisfies its plain name" gate_allows "$home" "$project" "$(bash_call 'git push')"
     printf '{"skills": ["requesting-code-review"]}' > "$state/session-s1.json"
     check "skills of the wrong shape count as none" gate_denies "$home" "$project" "$(bash_call 'git push')"
+    rm -f "$state/session-s1.json"
+    claude_hook "$home" tool '{"session_id":"s1","tool_name":"Skill","tool_input":{"skill":"superpowers:requesting-code-review"}}' >/dev/null
+    check "a skill the tool event recorded satisfies the gate" gate_allows "$home" "$project" "$(bash_call 'git push')"
 }
 
 test_project_gates_untrusted_files() {
