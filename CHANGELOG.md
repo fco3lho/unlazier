@@ -2,6 +2,12 @@
 
 All notable changes to Unlazier (called Unlazier AI before version 2.1) are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Silent alerts on Linux:** the alert played `button-pressed.oga`, which the freedesktop sound theme of Fedora, Debian, and Ubuntu does not have, so the player failed. When the terminal bell was out of reach too, there was no sound at all. The alert now plays `bell.oga`, which the theme has.
+
 ## [2.6.0] - 2026-12-04
 
 ### Added

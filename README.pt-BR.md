@@ -222,7 +222,7 @@ O Unlazier toca três bipes curtos quando o assistente precisa de você: quando 
 
 - **Windows e WSL:** o bipe vem do Windows.
 - **macOS:** o som do sistema "Tink".
-- **Linux:** o som "button pressed" do ambiente gráfico, ou o sino do terminal quando não há player de som.
+- **Linux:** o som "bell" do ambiente gráfico, ou o sino do terminal quando não há player de som.
 
 Algumas ferramentas avisam menos momentos; veja a coluna Alertas em [Ferramentas suportadas](#ferramentas-suportadas).
 

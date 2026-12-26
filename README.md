@@ -220,7 +220,7 @@ Unlazier plays three short beeps when the assistant needs you: when it asks for 
 
 - **Windows and WSL:** the beep comes from Windows.
 - **macOS:** the system sound "Tink".
-- **Linux:** the desktop's "button pressed" sound, or the terminal bell when there is no sound player.
+- **Linux:** the desktop's "bell" sound, or the terminal bell when there is no sound player.
 
 Some tools signal fewer moments; see the Alerts column in [Supported Tools](#supported-tools).
 

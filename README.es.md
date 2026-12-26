@@ -222,7 +222,7 @@ Unlazier hace sonar tres pitidos cortos cuando el asistente te necesita: cuando 
 
 - **Windows y WSL:** el pitido sale de Windows.
 - **macOS:** el sonido del sistema "Tink".
-- **Linux:** el sonido "button pressed" del escritorio, o la campana de la terminal cuando no hay reproductor de sonido.
+- **Linux:** el sonido "bell" del escritorio, o la campana de la terminal cuando no hay reproductor de sonido.
 
 Algunas herramientas avisan en menos momentos; mira la columna Alertas en [Herramientas compatibles](#herramientas-compatibles).
 
