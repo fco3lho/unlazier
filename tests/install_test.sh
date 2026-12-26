@@ -224,6 +224,28 @@ test_cline_question_alert_filters_tools() {
     check "alert for a question" test "$(wc -l < "$alert_log" | tr -d ' ')" = "1"
 }
 
+test_linux_alert_plays_an_existing_sound() {
+    local home log
+    echo "the Linux alert plays a sound of the freedesktop theme"
+    if [[ "$OSTYPE" != linux* ]] || [ ! -d /usr/share/sounds/freedesktop/stereo ] \
+        || grep -qi microsoft /proc/version; then
+        echo "  skip  needs Linux with the freedesktop sound theme"
+        return
+    fi
+    home="$(new_home)"
+    log="$home/sounds.log"
+    # A stub replaces the player so the test is silent; like paplay, it fails on a missing file.
+    mkdir "$home/bin"
+    cat > "$home/bin/paplay" <<STUB
+#!/bin/bash
+[ -f "\$1" ] && echo "\$1" >> "$log"
+STUB
+    chmod +x "$home/bin/paplay"
+    PATH="$home/bin:$PATH" bash "$REPO_DIR/hooks/alert.sh" 2>/dev/null
+
+    check "three beeps played" test "$(wc -l 2>/dev/null < "$log" | tr -d ' ')" = "3"
+}
+
 test_reinstall_is_idempotent() {
     local home
     echo "reinstalling keeps a single copy"
@@ -1936,6 +1958,7 @@ main() {
     test_statusline_keeps_window_after_reset
     test_statusline_saves_payload_without_saved_window
     test_cline_question_alert_filters_tools
+    test_linux_alert_plays_an_existing_sound
     echo
     echo "$PASSED passed, $FAILED failed"
     [ "$FAILED" -eq 0 ]

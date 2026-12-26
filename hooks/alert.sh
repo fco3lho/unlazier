@@ -26,7 +26,7 @@ play_alert() {
         done
     elif command -v paplay >/dev/null 2>&1; then
         for _ in 1 2 3; do
-            paplay /usr/share/sounds/freedesktop/stereo/button-pressed.oga >/dev/null 2>&1 \
+            paplay /usr/share/sounds/freedesktop/stereo/bell.oga >/dev/null 2>&1 \
                 || { printf '\a' > /dev/tty; } 2>/dev/null
             sleep 0.05
         done
